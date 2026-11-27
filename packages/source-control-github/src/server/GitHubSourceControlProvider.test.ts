@@ -556,12 +556,19 @@ describe("GitHubSourceControlProvider change request lookups by head", () => {
 });
 
 describe("GitHubSourceControlProvider scheduled poll batching", () => {
-  const staggeredReads = (scheduledPoll: boolean) => {
+  const TICK_MS = 570_000;
+  // Reads `first`, waits `gapMs`, reads `second`, then lets both finish; returns the documents
+  // sent before the last step and in total.
+  const staggeredReads = (
+    scheduledPoll: boolean,
+    options: { readonly startMs: number; readonly gapMs: number; readonly settleMs: number },
+  ) => {
     const { layer, graphqlCalls } = harness({
       remotes: remotesOutput(["origin", "git@github.com:acme/web.git"]),
       graphql: () => ({ pullRequests: { nodes: [] } }),
     });
     return Effect.gen(function* () {
+      yield* TestClock.setTime(options.startMs);
       const gh = yield* GitHubSourceControlProvider.make;
       const read = (headSelector: string) =>
         gh
@@ -571,21 +578,55 @@ describe("GitHubSourceControlProvider scheduled poll batching", () => {
             Effect.forkChild,
           );
       const first = yield* read("first");
-      yield* TestClock.adjust("2 seconds");
+      yield* TestClock.adjust(options.gapMs);
       const second = yield* read("second");
-      yield* TestClock.adjust("3 seconds");
+      const beforeSettle = graphqlCalls.length;
+      yield* TestClock.adjust(options.settleMs);
       yield* Fiber.join(first);
       yield* Fiber.join(second);
-      return graphqlCalls.length;
+      return { beforeSettle, documents: graphqlCalls.length };
     }).pipe(Effect.provide(layer));
   };
+  const midTick = { startMs: TICK_MS + 100_000, gapMs: 2_000, settleMs: 3_000 };
 
   it.effect("puts a poll's staggered head lookups in one document", () =>
-    Effect.map(staggeredReads(true), (documents) => assert.strictEqual(documents, 1)),
+    Effect.map(staggeredReads(true, midTick), ({ documents }) => assert.strictEqual(documents, 1)),
   );
 
   it.effect("sends other background lookups on their own short window", () =>
-    Effect.map(staggeredReads(false), (documents) => assert.strictEqual(documents, 2)),
+    Effect.map(staggeredReads(false, midTick), ({ documents }) => assert.strictEqual(documents, 2)),
+  );
+
+  it.effect("holds a boundary's lookups to the collect window's end, in one document", () =>
+    // 3 s and 14 s after the boundary: a 5 s window from the first read would send two documents.
+    Effect.map(
+      staggeredReads(true, { startMs: 2 * TICK_MS + 3_000, gapMs: 11_000, settleMs: 11_000 }),
+      ({ beforeSettle, documents }) => {
+        assert.strictEqual(beforeSettle, 0);
+        assert.strictEqual(documents, 1);
+      },
+    ),
+  );
+
+  it.effect("sends a boundary lookup that arrives after the collect window on its own window", () =>
+    Effect.map(
+      staggeredReads(true, { startMs: 2 * TICK_MS + 3_000, gapMs: 30_000, settleMs: 5_000 }),
+      ({ beforeSettle, documents }) => {
+        assert.strictEqual(beforeSettle, 1);
+        assert.strictEqual(documents, 2);
+      },
+    ),
+  );
+
+  it.effect("lets a lookup just before a boundary wait for that boundary's window", () =>
+    // 2 s before the boundary, then 4 s after it: a 5 s window would have sent the first alone.
+    Effect.map(
+      staggeredReads(true, { startMs: 3 * TICK_MS - 2_000, gapMs: 6_000, settleMs: 21_000 }),
+      ({ beforeSettle, documents }) => {
+        assert.strictEqual(beforeSettle, 0);
+        assert.strictEqual(documents, 1);
+      },
+    ),
   );
 });
 

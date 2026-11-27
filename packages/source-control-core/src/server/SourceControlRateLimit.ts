@@ -32,6 +32,45 @@ export const ScheduledPoll = Context.Reference<boolean>(
   { defaultValue: () => false },
 );
 
+/**
+ * The tick every server-side pull request poll runs on. Ticks start on wall-clock multiples of
+ * this interval, so every reader agrees on where a boundary falls.
+ */
+export const SCHEDULED_POLL_TICK = Duration.seconds(570);
+
+/**
+ * After a tick boundary, scheduled-poll reads are held this long, so the boundary's refill, thread
+ * polls and settlement sweep share one document per kind even when their git reads take seconds.
+ * One tick plus this window stays inside the ten-minute badge limit.
+ */
+const SCHEDULED_POLL_BOUNDARY_COLLECT = Duration.seconds(25);
+
+const SCHEDULED_POLL_TICK_MS = Duration.toMillis(SCHEDULED_POLL_TICK);
+const SCHEDULED_POLL_BOUNDARY_COLLECT_MS = Duration.toMillis(SCHEDULED_POLL_BOUNDARY_COLLECT);
+
+/**
+ * How long a scheduled-poll batch that opens at `nowMs` waits before it sends. Inside a tick's
+ * collect window it waits for the window's end; a batch whose own window would cross the next
+ * boundary waits for that boundary's window instead; any other batch waits `windowMs`.
+ */
+export function scheduledPollBatchDelayMs(nowMs: number, windowMs: number): number {
+  const intoTick =
+    ((nowMs % SCHEDULED_POLL_TICK_MS) + SCHEDULED_POLL_TICK_MS) % SCHEDULED_POLL_TICK_MS;
+  if (intoTick < SCHEDULED_POLL_BOUNDARY_COLLECT_MS) {
+    return SCHEDULED_POLL_BOUNDARY_COLLECT_MS - intoTick;
+  }
+  const untilBoundary = SCHEDULED_POLL_TICK_MS - intoTick;
+  return untilBoundary < windowMs ? untilBoundary + SCHEDULED_POLL_BOUNDARY_COLLECT_MS : windowMs;
+}
+
+/** A batch delay for scheduled-poll resolvers, anchored to the tick boundary's collect window. */
+export const scheduledPollBatchDelay = (window: Duration.Input): Effect.Effect<void> => {
+  const windowMs = Duration.toMillis(window);
+  return Effect.flatMap(Clock.currentTimeMillis, (nowMs) =>
+    Effect.sleep(Duration.millis(scheduledPollBatchDelayMs(nowMs, windowMs))),
+  );
+};
+
 interface RateLimitKey {
   readonly provider: SourceControlProviderKind;
   readonly host: string;

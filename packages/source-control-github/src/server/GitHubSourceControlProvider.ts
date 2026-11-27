@@ -651,7 +651,10 @@ export const make = Effect.gen(function* () {
   );
   const scheduledPollHeadResolver = headResolver.pipe(
     RequestResolver.batchN(BACKGROUND_HEAD_LOOKUPS_PER_DOCUMENT),
-    RequestResolver.setDelay(SCHEDULED_POLL_HEAD_LOOKUP_BATCH_WINDOW),
+    // A boundary's refill, thread polls and settlement sweep all land in its collect window.
+    RequestResolver.setDelayEffect(
+      SourceControlRateLimit.scheduledPollBatchDelay(SCHEDULED_POLL_HEAD_LOOKUP_BATCH_WINDOW),
+    ),
   );
 
   const listByHead = Effect.fn("GitHubSourceControlProvider.listByHead")(function* (input: {

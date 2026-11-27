@@ -2,12 +2,13 @@ import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 
 /**
  * Every server-side pull request poll runs on this tick, so one tick's reads share one GraphQL
  * document per kind. 9.5 minutes leaves the tick's own reads inside the ten-minute badge limit.
  */
-export const BACKGROUND_PULL_REQUEST_POLL_INTERVAL = Duration.seconds(570);
+export const BACKGROUND_PULL_REQUEST_POLL_INTERVAL = SourceControlRateLimit.SCHEDULED_POLL_TICK;
 
 /** How old a read a caller nobody is watching may reuse. */
 export const BACKGROUND_PULL_REQUEST_MAX_AGE = Duration.minutes(10);

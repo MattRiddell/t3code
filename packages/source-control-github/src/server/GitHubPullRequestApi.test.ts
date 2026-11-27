@@ -1333,7 +1333,15 @@ layer("GitHubPullRequestApi.layer", (it) => {
     }),
   );
 
-  const staggeredSummaries = Effect.fn("staggeredSummaries")(function* (scheduledPoll: boolean) {
+  const staggeredSummaries = Effect.fn("staggeredSummaries")(function* (
+    scheduledPoll: boolean,
+    options: { readonly startMs: number; readonly gapMs: number; readonly settleMs: number } = {
+      startMs: 670_000,
+      gapMs: 1_000,
+      settleMs: 1_000,
+    },
+  ) {
+    yield* TestClock.setTime(options.startMs);
     mockedExecute.mockReturnValue(
       Effect.succeed(
         output(
@@ -1353,20 +1361,32 @@ layer("GitHubPullRequestApi.layer", (it) => {
           Effect.forkChild,
         );
     const first = yield* read(7);
-    yield* TestClock.adjust("1 second");
+    yield* TestClock.adjust(options.gapMs);
     const second = yield* read(8);
-    yield* TestClock.adjust("1 second");
+    const beforeSettle = mockedExecute.mock.calls.length;
+    yield* TestClock.adjust(options.settleMs);
     yield* Fiber.join(first);
     yield* Fiber.join(second);
-    return mockedExecute.mock.calls.length;
+    return { beforeSettle, documents: mockedExecute.mock.calls.length };
   });
 
   it.effect("puts a poll's staggered summaries in one document", () =>
-    Effect.map(staggeredSummaries(true), (documents) => assert.strictEqual(documents, 1)),
+    Effect.map(staggeredSummaries(true), ({ documents }) => assert.strictEqual(documents, 1)),
   );
 
   it.effect("sends other summaries on their own short window", () =>
-    Effect.map(staggeredSummaries(false), (documents) => assert.strictEqual(documents, 2)),
+    Effect.map(staggeredSummaries(false), ({ documents }) => assert.strictEqual(documents, 2)),
+  );
+
+  it.effect("holds a boundary poll's summaries to the collect window's end, in one document", () =>
+    // 2 s and 6 s after the boundary: a 2 s window from the first read would send two documents.
+    Effect.map(
+      staggeredSummaries(true, { startMs: 1_140_000 + 2_000, gapMs: 4_000, settleMs: 19_000 }),
+      ({ beforeSettle, documents }) => {
+        assert.strictEqual(beforeSettle, 0);
+        assert.strictEqual(documents, 1);
+      },
+    ),
   );
 
   it.effect(

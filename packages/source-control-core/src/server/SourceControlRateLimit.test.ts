@@ -99,3 +99,20 @@ it.effect("keeps a fresh provider reset from an older request", () =>
     assert.equal((yield* Effect.flip(limits.check(github))).retryAt, 61_000);
   }).pipe(Effect.provide(SourceControlRateLimit.layer)),
 );
+
+it("anchors scheduled-poll batches to the tick boundary's collect window", () => {
+  const tick = 570_000;
+  const delay = SourceControlRateLimit.scheduledPollBatchDelayMs;
+  // Inside the collect window: wait for its end.
+  assert.strictEqual(delay(2 * tick, 5_000), 25_000);
+  assert.strictEqual(delay(2 * tick + 3_000, 5_000), 22_000);
+  assert.strictEqual(delay(2 * tick + 24_999, 5_000), 1);
+  // Past it: the caller's own window.
+  assert.strictEqual(delay(2 * tick + 25_000, 5_000), 5_000);
+  assert.strictEqual(delay(2 * tick + 300_000, 2_000), 2_000);
+  // A window that would cross the next boundary waits for that boundary's collect window.
+  assert.strictEqual(delay(3 * tick - 2_000, 5_000), 27_000);
+  assert.strictEqual(delay(3 * tick - 5_000, 5_000), 5_000);
+  // One tick plus the window stays inside ten minutes.
+  assert.isAtMost(tick + delay(3 * tick, 5_000), 600_000);
+});

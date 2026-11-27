@@ -1911,8 +1911,11 @@ export const make = Effect.gen(function* () {
     RequestResolver.setDelay(SUMMARY_BATCH_WINDOW),
     RequestResolver.batchN(STAT_ALIASES_PER_REQUEST),
   );
+  // The reactor's boundary poll and the settlement sweep's reads share the collect window.
   const scheduledPollSummaryResolver = unwindowedSummaryResolver.pipe(
-    RequestResolver.setDelay(SCHEDULED_POLL_SUMMARY_BATCH_WINDOW),
+    RequestResolver.setDelayEffect(
+      SourceControlRateLimit.scheduledPollBatchDelay(SCHEDULED_POLL_SUMMARY_BATCH_WINDOW),
+    ),
     RequestResolver.batchN(STAT_ALIASES_PER_REQUEST),
   );
   const getPullRequestSummary: GitHubPullRequestApi["Service"]["getPullRequestSummary"] = Effect.fn(
