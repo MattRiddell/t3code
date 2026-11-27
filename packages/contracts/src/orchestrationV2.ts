@@ -858,6 +858,11 @@ export const OrchestrationV2Run = Schema.Struct({
   workspacePreparation: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
   /** Starts a new provider conversation; earlier runs stay visible but never reach the provider. */
   freshContext: Schema.optional(Schema.Boolean),
+  /**
+   * "run": this run used its own model and provider instance and left the thread's selection as
+   * it was. Like a fresh schedule run, it is a side conversation that the thread's own continues past.
+   */
+  selectionScope: Schema.optional(Schema.Literal("run")),
   /** The JSON Schema of the result this run was asked to return as data. */
   outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
   /**
@@ -3644,6 +3649,12 @@ export const OrchestrationV2Command = Schema.Union([
     idleCompaction: Schema.optional(OrchestrationV2IdleCompaction),
     /** Start a new provider session without the thread's earlier context. Never steers. */
     freshContext: Schema.optional(Schema.Boolean),
+    /**
+     * "run": an automated run on `modelSelection` that leaves the thread's selection, and so the
+     * composer's picker, as it was. Needs `freshContext` and `modelSelection`. Sends that arrive
+     * while it runs queue behind it on their own selection instead of steering into it.
+     */
+    selectionScope: Schema.optional(Schema.Literal("run")),
     /** Asks the run for a result as data matching this JSON Schema. Never steers. */
     outputSchema: Schema.optional(Schema.Record(Schema.String, Schema.Json)),
     commandId: CommandId,

@@ -2,12 +2,16 @@ import type { OrchestrationV2Run, OrchestrationV2ThreadProjection } from "@t3too
 
 import { cancelledBeforeStart } from "./RestartBackgroundNote.ts";
 
-/** A fresh-session schedule run starts a side conversation; the thread's own one continues past it. */
+/**
+ * A fresh-session schedule run, or a fresh run on a run-scoped selection, starts a side
+ * conversation; the thread's own one continues past it.
+ */
 export function isScheduledFreshRun(
-  run: Pick<OrchestrationV2Run, "id" | "freshContext" | "userMessageId">,
+  run: Pick<OrchestrationV2Run, "id" | "freshContext" | "userMessageId" | "selectionScope">,
   turnItems: OrchestrationV2ThreadProjection["turnItems"],
 ): boolean {
   if (run.freshContext !== true) return false;
+  if (run.selectionScope === "run") return true;
   // A steering restart replaces userMessageId; the run's first prompt still records its origin.
   // A compacted thread's command read loads these prompts for every fresh-context run.
   let prompt: OrchestrationV2ThreadProjection["turnItems"][number] | undefined;

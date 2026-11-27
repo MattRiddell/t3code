@@ -78,6 +78,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import { ROLLBACK_FAILED_MESSAGE } from "./CheckpointRollbackService.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as EventStore from "./EventStore.ts";
@@ -10896,6 +10897,229 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         // Pinned tasks keep today's behaviour: the thread follows the run's selection back.
         assert.deepEqual(after.thread.modelSelection, pinnedSelection);
       }),
+  );
+
+  const createRunScopedThread = (threadId: ThreadId) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`${threadId}:create`),
+        threadId,
+        projectId: ProjectId.make(`${threadId}:project`),
+        createdBy: "user",
+        creationSource: "web",
+        title: "Run-scoped wake",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+    });
+  const wakeSelection = { instanceId: alternateInstanceId, model: "gpt-5.5" } as const;
+  const dispatchRunScopedWake = (
+    threadId: ThreadId,
+    dispatchMode: { readonly type: "start_immediately" } | { readonly type: "queue_after_active" },
+  ) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`${threadId}:wake`),
+        threadId,
+        messageId: MessageId.make(`${threadId}:wake`),
+        text: "Automated wake",
+        attachments: [],
+        modelSelection: wakeSelection,
+        freshContext: true,
+        selectionScope: "run",
+        dispatchMode,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      return (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+        (run) => run.userMessageId === MessageId.make(`${threadId}:wake`),
+      )!;
+    });
+
+  it.effect("starts an immediate run-scoped wake on its own model and home", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("runtime-layer-run-scoped-immediate");
+      yield* createRunScopedThread(threadId);
+      const wake = yield* dispatchRunScopedWake(threadId, { type: "start_immediately" });
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      // The run record names the wake's model and provider home.
+      assert.equal(wake.selectionScope, "run");
+      assert.equal(wake.freshContext, true);
+      assert.deepEqual(wake.modelSelection, wakeSelection);
+      assert.equal(wake.providerInstanceId, alternateInstanceId);
+      assert.equal(
+        after.attempts.find((attempt) => attempt.id === wake.activeAttemptId)?.providerInstanceId,
+        alternateInstanceId,
+      );
+      // The console's selection stays where the human left it.
+      assert.deepEqual(after.thread.modelSelection, modelSelection);
+      assert.equal(after.thread.providerInstanceId, modelSelection.instanceId);
+      // A side conversation: the human's own conversation continues past it.
+      assert.equal(contextBoundaryOrdinal(after), 0);
+    }),
+  );
+
+  it.effect("starts a queued run-scoped wake on its own model and leaves the thread's pick", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("runtime-layer-run-scoped-queued");
+      yield* createRunScopedThread(threadId);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`${threadId}:active`),
+        threadId,
+        messageId: MessageId.make(`${threadId}:active`),
+        text: "Busy",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const active = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      const queued = yield* dispatchRunScopedWake(threadId, { type: "queue_after_active" });
+      assert.equal(queued.status, "queued");
+      assert.equal(queued.selectionScope, "run");
+      assert.deepEqual(queued.modelSelection, wakeSelection);
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make(`${threadId}:stop`),
+        threadId,
+        runId: active.id,
+        holdQueue: true,
+      });
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make(`${threadId}:resume`),
+        threadId,
+      });
+      yield* orchestrator.resumeQueuedRuns;
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      const delivered = after.runs.find((run) => run.id === queued.id)!;
+      assert.equal(delivered.status, "starting");
+      assert.deepEqual(delivered.modelSelection, wakeSelection);
+      assert.equal(
+        after.attempts.find((attempt) => attempt.id === delivered.activeAttemptId)
+          ?.providerInstanceId,
+        alternateInstanceId,
+      );
+      assert.deepEqual(after.thread.modelSelection, modelSelection);
+      assert.equal(after.thread.providerInstanceId, modelSelection.instanceId);
+    }),
+  );
+
+  it.effect("queues a console send behind a run-scoped wake on the human's pick, once", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const threadId = ThreadId.make("runtime-layer-run-scoped-console-send");
+      const humanMessageId = MessageId.make(`${threadId}:human`);
+      const humanCommandId = CommandId.make(`${threadId}:human`);
+      yield* createRunScopedThread(threadId);
+      const wake = yield* dispatchRunScopedWake(threadId, { type: "start_immediately" });
+      // The composer sends its visible pick and asks to join the active work.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: humanCommandId,
+        threadId,
+        messageId: humanMessageId,
+        text: "Human follow-up",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+        deliveryIntent: "steer",
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const during = yield* orchestrator.getThreadProjection(threadId);
+      const humanRuns = during.runs.filter((run) => run.userMessageId === humanMessageId);
+      assert.lengthOf(humanRuns, 1);
+      assert.notEqual(humanRuns[0]!.id, wake.id);
+      assert.equal(humanRuns[0]!.status, "queued");
+      // It waits for its own turn rather than parking as a steer into the wake's session.
+      assert.isUndefined(humanRuns[0]!.steerWhenReadyRunId);
+      assert.deepEqual(humanRuns[0]!.modelSelection, modelSelection);
+      assert.notEqual(
+        during.messages.find((message) => message.id === humanMessageId)?.runId,
+        wake.id,
+      );
+      assert.notInclude(
+        (yield* outbox.listByCommandId(humanCommandId)).map((effect) => effect.request.type),
+        "provider-turn.steer",
+      );
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make(`${threadId}:stop-wake`),
+        threadId,
+        runId: wake.id,
+        holdQueue: true,
+      });
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make(`${threadId}:resume`),
+        threadId,
+      });
+      yield* orchestrator.resumeQueuedRuns;
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      const delivered = after.runs.filter((run) => run.userMessageId === humanMessageId);
+      assert.lengthOf(delivered, 1);
+      assert.equal(delivered[0]!.status, "starting");
+      assert.deepEqual(delivered[0]!.modelSelection, modelSelection);
+      assert.equal(
+        after.attempts.find((attempt) => attempt.id === delivered[0]!.activeAttemptId)
+          ?.providerInstanceId,
+        modelSelection.instanceId,
+      );
+      assert.lengthOf(
+        after.messages.filter((message) => message.id === humanMessageId),
+        1,
+      );
+      assert.deepEqual(after.thread.modelSelection, modelSelection);
+    }),
+  );
+
+  it.effect.each([
+    { label: "without a fresh context", freshContext: undefined, pick: wakeSelection },
+    { label: "without a model", freshContext: true, pick: undefined },
+  ] as const)("refuses a run-scoped wake $label", ({ freshContext, pick }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make(
+        `runtime-layer-run-scoped-refused-${freshContext === undefined ? "fresh" : "model"}`,
+      );
+      yield* createRunScopedThread(threadId);
+      const sequence = yield* orchestrator.getThreadEventSequence(threadId);
+      const refused = yield* Effect.flip(
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:wake`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:wake`),
+          text: "Automated wake",
+          attachments: [],
+          ...(pick === undefined ? {} : { modelSelection: pick }),
+          ...(freshContext === undefined ? {} : { freshContext }),
+          selectionScope: "run",
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        }),
+      );
+      assert.instanceOf(refused, Orchestrator.OrchestratorDispatchError);
+      assert.equal(
+        refused.cause,
+        'selectionScope "run" needs freshContext and an explicit modelSelection.',
+      );
+      assert.equal(yield* orchestrator.getThreadEventSequence(threadId), sequence);
+    }),
   );
 
   it.effect(

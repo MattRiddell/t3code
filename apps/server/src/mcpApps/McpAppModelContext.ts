@@ -107,7 +107,9 @@ export const layer = Layer.effect(
               AND json_extract(b.payload_json, '$.startedAt') IS NULL
               AND json_extract(b.payload_json, '$.restartContinuationOfRunId') IS NULL
             )
-            -- Mirrors isScheduledFreshRun: the run's first prompt, else its userMessageId's row.
+            -- Mirrors isScheduledFreshRun: a run-scoped run, else the run's first prompt, else
+            -- its userMessageId's row.
+            AND json_extract(b.payload_json, '$.selectionScope') IS NOT 'run'
             AND (
               SELECT json_extract(ti.payload_json, '$.scheduledTaskId')
               FROM orchestration_v2_projection_turn_items AS ti
