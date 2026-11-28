@@ -593,6 +593,67 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
     }),
   );
 
+  // agy 1.5.14 writes the idle notice with no sourceMetadata; the child is named only in its text.
+  const idleNotice146Case = (content: string) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profile = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-idle-1514-" });
+      const writeJson = (segments: ReadonlyArray<string>, value: unknown) => {
+        const file = path.join(profile, "antigravity-acp", "brain", ...segments);
+        return fs
+          .makeDirectory(path.dirname(file), { recursive: true })
+          .pipe(Effect.andThen(fs.writeFileString(file, JSON.stringify(value))));
+      };
+      yield* writeJson([ROOT, ".system_generated", "subagents", `${CHILD}.json`], {
+        conversationId: CHILD,
+        subagentDescriptor: { typeName: "self", role: "Test Subagent" },
+        state: "SUBAGENT_STATE_ALIVE",
+        spawnStepIndex: 2,
+      });
+      yield* writeJson([CHILD, ".system_generated", "messages", "launch.json"], {
+        sender: ROOT,
+        content: "Reply directly with PONG. Do not call send_message.",
+        sourceMetadata: {
+          tool: { conversationId: ROOT, toolCall: { id: "call_idle", name: "invoke_subagent" } },
+        },
+      });
+      yield* writeJson([ROOT, ".system_generated", "messages", "idle.json"], {
+        id: "idle",
+        recipient: ROOT,
+        sender: "system",
+        priority: "MESSAGE_PRIORITY_HIGH",
+        timestamp: "2026-11-28T22:28:09.986466172Z",
+        content,
+      });
+      return yield* readAntigravityChildrenAtWork({
+        profileDirectory: profile,
+        rootSessionId: ROOT,
+        toolCallIds: ["call_idle"],
+      });
+    });
+
+  it.effect("counts a child named only in an agy 1.5.14 idle notice's text as no longer at work", () =>
+    Effect.gen(function* () {
+      expect(
+        yield* idleNotice146Case(
+          `Subagent ${CHILD} has gone idle. This was the subagent's most recent response: PONG`,
+        ),
+      ).toEqual([]);
+    }),
+  );
+
+  it.effect("keeps a child at work when a metadata-free system message is not its idle notice", () =>
+    Effect.gen(function* () {
+      expect(yield* idleNotice146Case(`Subagent ${CHILD} is still running.`)).toEqual([
+        "call_idle",
+      ]);
+      expect(
+        yield* idleNotice146Case("Subagent other-child has gone idle. Most recent response: PONG"),
+      ).toEqual(["call_idle"]);
+    }),
+  );
+
   it.effect(
     "reads legacy disk-backed swarm worker transcripts and tracks working vs parked or killed members",
     () =>

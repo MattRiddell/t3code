@@ -1227,6 +1227,13 @@ async function readInbox(profileRoot: string, conversationId: string) {
 
 type ChildMessage = Awaited<ReturnType<typeof readInbox>>[number];
 
+const IDLE_NOTICE = /^Subagent (\S+) has gone idle\./;
+
+/** The child a runtime "has gone idle" notice reports: its metadata, else the id in its text. */
+function idleNoticeChildId(message: ChildMessage): string | undefined {
+  return message.sourceMetadata?.conversationId ?? message.content?.match(IDLE_NOTICE)?.[1];
+}
+
 async function listDetachedChildIds(
   profileRoot: string,
   rootSessionId: string,
@@ -1554,8 +1561,9 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
       const reported = new Set(
         (await readInbox(profileRoot, input.rootSessionId)).map((message) =>
           // A child that ends its turn without send_message is reported by the runtime's
-          // "has gone idle" notice, which names the child only in its metadata.
-          message.sender === "system" ? message.sourceMetadata?.conversationId : message.sender,
+          // "has gone idle" notice. agy 1.5.19 names the child in its metadata; agy 1.5.14
+          // writes no metadata, so the child id is read from the notice text instead.
+          message.sender === "system" ? idleNoticeChildId(message) : message.sender,
         ),
       );
       const swarmMembers = await readDiskSwarmMembersByConversationId(
