@@ -273,8 +273,10 @@ const make = Effect.gen(function* () {
           ...input,
           projectId: input.projectId ?? thread.projectId,
         });
-        // Reading the issue proves it exists and names it for the thread's row.
-        const issue = target.issue ?? (yield* issues.linkMetadata(refOf(target)));
+        // Reading the issue proves it exists and names it for the thread's row; a row this
+        // thread already has did both when it was written.
+        const existing = (thread.issues ?? []).find((link) => threadIssueKeysEqual(link, target));
+        const issue = target.issue ?? existing ?? (yield* issues.linkMetadata(refOf(target)));
         const url = target.url ?? issue.url;
         const { alreadyLinked } = yield* threadIssues
           .link({

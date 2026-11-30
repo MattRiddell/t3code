@@ -65,12 +65,14 @@ const SCOPE_CONCURRENCY = 4;
 // Every client polls linked issues; one shared read per window keeps them off the tracker's quota.
 const DETAIL_CACHE_TTL = Duration.seconds(30);
 const DETAIL_CACHE_CAPACITY = 512;
+/** A key the tracker said is missing is not read again for a day; a write to it clears that. */
+const MISSING_LINK_TTL = Duration.hours(24);
 
 /** Equal by `key` alone, so the cache can run the read it carries on a miss. */
-class DetailRead implements Equal.Equal {
+class DetailRead<A = TrackerIssueDetail> implements Equal.Equal {
   readonly key: string;
-  readonly lookup: Effect.Effect<TrackerIssueDetail, IssueError>;
-  constructor(key: string, lookup: Effect.Effect<TrackerIssueDetail, IssueError>) {
+  readonly lookup: Effect.Effect<A, IssueError>;
+  constructor(key: string, lookup: Effect.Effect<A, IssueError>) {
     this.key = key;
     this.lookup = lookup;
   }
@@ -244,9 +246,19 @@ const make = Effect.gen(function* () {
     capacity: DETAIL_CACHE_CAPACITY,
     timeToLive: (exit) => (Exit.isSuccess(exit) ? DETAIL_CACHE_TTL : Duration.zero),
   });
+  /** Only a not-found answer is kept, so a repeated link of a missing key sends no document. */
+  const linkReads = yield* Cache.makeWith((read: DetailRead<TrackerIssueLink>) => read.lookup, {
+    capacity: DETAIL_CACHE_CAPACITY,
+    timeToLive: (exit) =>
+      Option.exists(Exit.findErrorOption(exit), isNotFound) ? MISSING_LINK_TTL : Duration.zero,
+  });
   /** After a write, the next read must see it. */
   const invalidateDetail = (project: ProjectTrackerBinding, key: string) =>
-    Cache.invalidate(details, new DetailRead(detailCacheKey(project, key), Effect.never));
+    Cache.invalidate(details, new DetailRead(detailCacheKey(project, key), Effect.never)).pipe(
+      Effect.andThen(
+        Cache.invalidate(linkReads, new DetailRead(detailCacheKey(project, key), Effect.never)),
+      ),
+    );
 
   const resolveStandaloneBindings = (
     binding: IssueTrackerProjectBinding | undefined,
@@ -616,14 +628,30 @@ const make = Effect.gen(function* () {
     requireProject(input).pipe(
       Effect.flatMap((project) => {
         const read = project.api.getIssueLink ?? project.api.getIssue;
-        return read({
-          cwd: project.project.workspaceRoot,
-          host: project.host,
-          scope: project.scope,
-          key: input.key,
-        }).pipe(
-          Effect.map(({ title, url, displayKey }) => ({ title, url, displayKey })),
-          Effect.mapError(toIssueError("detail")),
+        return Cache.get(
+          linkReads,
+          new DetailRead(
+            detailCacheKey(project, input.key),
+            read({
+              cwd: project.project.workspaceRoot,
+              host: project.host,
+              scope: project.scope,
+              key: input.key,
+            }).pipe(
+              Effect.map(({ title, url, displayKey }) => ({ title, url, displayKey })),
+              Effect.mapError(toIssueError("detail")),
+              Effect.mapError((error) =>
+                error._tag === "IssueOperationError" && error.reason === "not-found"
+                  ? new IssueOperationError({
+                      operation: error.operation,
+                      reason: "not-found",
+                      detail: `No issue ${input.key} was found in ${project.scope} on ${project.host}.`,
+                      cause: error.cause,
+                    })
+                  : error,
+              ),
+            ),
+          ),
         );
       }),
     );

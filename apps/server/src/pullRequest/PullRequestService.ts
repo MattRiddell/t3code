@@ -23,10 +23,10 @@ import {
   type ProjectId,
   type PullRequestAction,
   type PullRequestActionInput,
-  type PullRequestActivity,
+  PullRequestActivity,
   type PullRequestCommentInput,
   type PullRequestCommentUpdateInput,
-  type PullRequestDetail,
+  PullRequestDetail,
   type PullRequestPreview,
   type PullRequestChecks,
   type PullRequestDiffFileContentsInput,
@@ -89,6 +89,7 @@ import type { SourceControlProviderContext } from "@t3tools/source-control-core/
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import {
   type ProviderChangeRequest,
+  type ProviderChangeRequestActivity,
   type ProviderChangeRequestDetail,
   type ProviderCheckLog,
   type ProviderCheckRerun,
@@ -177,6 +178,13 @@ const routingCredential = Context.Reference<{
 const credentialNamespace = Symbol("pullRequestCredentialNamespace");
 type CredentialRef = PullRequestRef & { readonly [credentialNamespace]?: string };
 
+export interface PullRequestAgentRead {
+  readonly detail: PullRequestDetail;
+  readonly activity: PullRequestActivity;
+}
+/** Where an agent read came from; counted per server for the hit rate in the trace. */
+type AgentReadSnapshot = "memory" | "persisted" | "host" | "separate";
+
 export class PullRequestService extends Context.Service<
   PullRequestService,
   {
@@ -258,6 +266,13 @@ export class PullRequestService extends Context.Service<
       input: PullRequestRef,
       options?: { readonly includeCommitStats?: boolean },
     ) => Effect.Effect<PullRequestActivity, PullRequestError>;
+    /**
+     * `detail` and `activity` without commit stats, as an agent reads them: from a snapshot no
+     * older than `detail`'s strict read serves, so the head an agent pins a merge to is as fresh.
+     */
+    readonly agentRead: (
+      input: PullRequestRef,
+    ) => Effect.Effect<PullRequestAgentRead, PullRequestError>;
     /** Emits when the host reports a change; empty where the host has no event feed. */
     readonly changes: (input: PullRequestRef) => Stream.Stream<void>;
     /** Whether the project's checkout is on a forge T3 reads change requests from. */
@@ -599,6 +614,9 @@ function withRateLimitBackoff(
     ...(api.getChangeRequestPreview === undefined
       ? {}
       : { getChangeRequestPreview: wrap("getChangeRequestPreview", api.getChangeRequestPreview) }),
+    ...(api.getChangeRequestRead === undefined
+      ? {}
+      : { getChangeRequestRead: wrap("getChangeRequestRead", api.getChangeRequestRead) }),
     ...(api.getChangeRequestChecks === undefined
       ? {}
       : { getChangeRequestChecks: wrap("getChangeRequestChecks", api.getChangeRequestChecks) }),
@@ -1941,6 +1959,73 @@ export const make = Effect.gen(function* () {
       }),
     );
 
+  const toDetail = (
+    project: SupportedProject,
+    changeRequest: ProviderChangeRequestDetail,
+    observedAt: number,
+    viewer: string | null,
+  ): PullRequestDetail => ({
+    provider: project.api.kind,
+    capabilities: project.api.capabilities,
+    projectId: project.project.id,
+    projectTitle: project.project.title,
+    workspaceRoot: project.project.workspaceRoot,
+    repository: project.repository,
+    number: changeRequest.number,
+    title: changeRequest.title,
+    body: changeRequest.body,
+    url: changeRequest.url,
+    author: changeRequest.author,
+    state: changeRequest.state,
+    isDraft: changeRequest.isDraft,
+    mergeability: changeRequest.mergeability,
+    ...(changeRequest.rebaseRequired === undefined
+      ? {}
+      : { rebaseRequired: changeRequest.rebaseRequired }),
+    additions: changeRequest.additions,
+    deletions: changeRequest.deletions,
+    changedFiles: changeRequest.changedFiles,
+    headBranch: changeRequest.headBranch,
+    ...(changeRequest.headRepositoryNameWithOwner === undefined
+      ? {}
+      : { headRepositoryNameWithOwner: changeRequest.headRepositoryNameWithOwner }),
+    ...(changeRequest.headSha ? { headSha: changeRequest.headSha } : {}),
+    baseBranch: changeRequest.baseBranch,
+    createdAt: changeRequest.createdAt,
+    updatedAt: changeRequest.updatedAt,
+    observedAt,
+    mergedAt: changeRequest.mergedAt,
+    ...(changeRequest.mergeCommitSha ? { mergeCommitSha: changeRequest.mergeCommitSha } : {}),
+    ...(changeRequest.mergedBy ? { mergedBy: changeRequest.mergedBy } : {}),
+    closedAt: changeRequest.closedAt,
+    reviewers: changeRequest.reviewers,
+    labels: changeRequest.labels,
+    checks: changeRequest.checks,
+    mergeCapabilities: changeRequest.mergeCapabilities,
+    viewerPermissions: changeRequest.viewerPermissions,
+    ...(viewer === null || viewer.trim().length === 0 ? {} : { viewer }),
+    ...(changeRequest.baseComparison === undefined
+      ? {}
+      : { baseComparison: changeRequest.baseComparison }),
+    ...(changeRequest.behindBy === undefined ? {} : { behindBy: changeRequest.behindBy }),
+    ...(changeRequest.autoMergeEnabled === undefined
+      ? {}
+      : { autoMergeEnabled: changeRequest.autoMergeEnabled }),
+    ...(changeRequest.autoMergeMethod === undefined
+      ? {}
+      : { autoMergeMethod: changeRequest.autoMergeMethod }),
+    ...(changeRequest.maintainerCanModify === undefined
+      ? {}
+      : { maintainerCanModify: changeRequest.maintainerCanModify }),
+    ...(changeRequest.workflowApprovalsRequired === undefined
+      ? {}
+      : { workflowApprovalsRequired: changeRequest.workflowApprovalsRequired }),
+    ...(changeRequest.mergeQueueRemoval === undefined
+      ? {}
+      : { mergeQueueRemoval: changeRequest.mergeQueueRemoval }),
+    ...(changeRequest.visibility === undefined ? {} : { visibility: changeRequest.visibility }),
+  });
+
   const detailUncached: PullRequestService["Service"]["detail"] = (input) =>
     requireProject(input).pipe(
       Effect.flatMap((project) =>
@@ -1958,71 +2043,9 @@ export const make = Effect.gen(function* () {
           ],
           { concurrency: 2 },
         ).pipe(
-          Effect.map(([{ value: changeRequest, observedAt }, viewer]): PullRequestDetail => ({
-            provider: project.api.kind,
-            capabilities: project.api.capabilities,
-            projectId: project.project.id,
-            projectTitle: project.project.title,
-            workspaceRoot: project.project.workspaceRoot,
-            repository: project.repository,
-            number: changeRequest.number,
-            title: changeRequest.title,
-            body: changeRequest.body,
-            url: changeRequest.url,
-            author: changeRequest.author,
-            state: changeRequest.state,
-            isDraft: changeRequest.isDraft,
-            mergeability: changeRequest.mergeability,
-            ...(changeRequest.rebaseRequired === undefined
-              ? {}
-              : { rebaseRequired: changeRequest.rebaseRequired }),
-            additions: changeRequest.additions,
-            deletions: changeRequest.deletions,
-            changedFiles: changeRequest.changedFiles,
-            headBranch: changeRequest.headBranch,
-            ...(changeRequest.headRepositoryNameWithOwner === undefined
-              ? {}
-              : { headRepositoryNameWithOwner: changeRequest.headRepositoryNameWithOwner }),
-            ...(changeRequest.headSha ? { headSha: changeRequest.headSha } : {}),
-            baseBranch: changeRequest.baseBranch,
-            createdAt: changeRequest.createdAt,
-            updatedAt: changeRequest.updatedAt,
-            observedAt,
-            mergedAt: changeRequest.mergedAt,
-            ...(changeRequest.mergeCommitSha
-              ? { mergeCommitSha: changeRequest.mergeCommitSha }
-              : {}),
-            ...(changeRequest.mergedBy ? { mergedBy: changeRequest.mergedBy } : {}),
-            closedAt: changeRequest.closedAt,
-            reviewers: changeRequest.reviewers,
-            labels: changeRequest.labels,
-            checks: changeRequest.checks,
-            mergeCapabilities: changeRequest.mergeCapabilities,
-            viewerPermissions: changeRequest.viewerPermissions,
-            ...(viewer === null || viewer.trim().length === 0 ? {} : { viewer }),
-            ...(changeRequest.baseComparison === undefined
-              ? {}
-              : { baseComparison: changeRequest.baseComparison }),
-            ...(changeRequest.behindBy === undefined ? {} : { behindBy: changeRequest.behindBy }),
-            ...(changeRequest.autoMergeEnabled === undefined
-              ? {}
-              : { autoMergeEnabled: changeRequest.autoMergeEnabled }),
-            ...(changeRequest.autoMergeMethod === undefined
-              ? {}
-              : { autoMergeMethod: changeRequest.autoMergeMethod }),
-            ...(changeRequest.maintainerCanModify === undefined
-              ? {}
-              : { maintainerCanModify: changeRequest.maintainerCanModify }),
-            ...(changeRequest.workflowApprovalsRequired === undefined
-              ? {}
-              : { workflowApprovalsRequired: changeRequest.workflowApprovalsRequired }),
-            ...(changeRequest.mergeQueueRemoval === undefined
-              ? {}
-              : { mergeQueueRemoval: changeRequest.mergeQueueRemoval }),
-            ...(changeRequest.visibility === undefined
-              ? {}
-              : { visibility: changeRequest.visibility }),
-          })),
+          Effect.map(([{ value: changeRequest, observedAt }, viewer]) =>
+            toDetail(project, changeRequest, observedAt, viewer),
+          ),
         ),
       ),
     );
@@ -2059,6 +2082,23 @@ export const make = Effect.gen(function* () {
       ),
     );
 
+  const toActivity = (activity: ProviderChangeRequestActivity): PullRequestActivity => ({
+    ...(activity.author === undefined ? {} : { author: activity.author }),
+    ...(activity.reviewers === undefined ? {} : { reviewers: activity.reviewers }),
+    comments: activity.comments,
+    commentCount: activity.commentCount,
+    commentsTruncated: activity.commentsTruncated,
+    ...(activity.reviewThreadsTruncated === undefined
+      ? {}
+      : { reviewThreadsTruncated: activity.reviewThreadsTruncated }),
+    reviewThreads: activity.reviewThreads,
+    ...(activity.overviewThreads === undefined
+      ? {}
+      : { overviewThreads: activity.overviewThreads }),
+    commits: activity.commits,
+    ...(activity.reactions === undefined ? {} : { reactions: activity.reactions }),
+  });
+
   const activityUncached: PullRequestService["Service"]["activity"] = (input, options) =>
     requireProject(input).pipe(
       Effect.flatMap((project) =>
@@ -2070,25 +2110,7 @@ export const make = Effect.gen(function* () {
             number: input.number,
             ...(options?.includeCommitStats === false ? { includeCommitStats: false } : {}),
           })
-          .pipe(
-            Effect.mapError(toPullRequestError("activity")),
-            Effect.map((activity): PullRequestActivity => ({
-              ...(activity.author === undefined ? {} : { author: activity.author }),
-              ...(activity.reviewers === undefined ? {} : { reviewers: activity.reviewers }),
-              comments: activity.comments,
-              commentCount: activity.commentCount,
-              commentsTruncated: activity.commentsTruncated,
-              ...(activity.reviewThreadsTruncated === undefined
-                ? {}
-                : { reviewThreadsTruncated: activity.reviewThreadsTruncated }),
-              reviewThreads: activity.reviewThreads,
-              ...(activity.overviewThreads === undefined
-                ? {}
-                : { overviewThreads: activity.overviewThreads }),
-              commits: activity.commits,
-              ...(activity.reactions === undefined ? {} : { reactions: activity.reactions }),
-            })),
-          ),
+          .pipe(Effect.mapError(toPullRequestError("activity")), Effect.map(toActivity)),
       ),
     );
 
@@ -3444,42 +3466,46 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  const recordDetailRead = Effect.fn("PullRequestService.recordDetailStats")(function* (
+    key: string,
+    statsKey: string,
+    value: PullRequestDetail,
+  ) {
+    // GitHub and Azure detail include the same checks; the checks TTL counts from their observation.
+    // Azure detail answers a failed policy read with no checks, which must not be cached.
+    if (
+      (value.provider === "github" ||
+        (value.provider === "azure-devops" && value.checks.length > 0)) &&
+      value.observedAt !== undefined &&
+      !(yield* Cache.has(checksCache, key))
+    ) {
+      yield* Cache.set(checksCache, key, {
+        state: value.state,
+        checks: value.checks,
+        observedAt: value.observedAt,
+        ...(value.workflowApprovalsRequired === undefined
+          ? {}
+          : { workflowApprovalsRequired: value.workflowApprovalsRequired }),
+      });
+    }
+    recordStats(
+      statsKey,
+      {
+        projectId: value.projectId,
+        repository: value.repository,
+        number: value.number,
+        additions: value.additions,
+        deletions: value.deletions,
+      },
+      yield* Clock.currentTimeMillis,
+    );
+  });
+
   const detailCache = yield* Cache.makeWith(
     (key: string) => {
       const statsKey = statsCacheKey(key);
       return detailUncached(refOfCacheKey(key)).pipe(
-        Effect.tap(
-          Effect.fn("PullRequestService.recordDetailStats")(function* (value: PullRequestDetail) {
-            // GitHub and Azure detail include the same checks; the checks TTL counts from their observation.
-            // Azure detail answers a failed policy read with no checks, which must not be cached.
-            if (
-              (value.provider === "github" ||
-                (value.provider === "azure-devops" && value.checks.length > 0)) &&
-              value.observedAt !== undefined &&
-              !(yield* Cache.has(checksCache, key))
-            ) {
-              yield* Cache.set(checksCache, key, {
-                state: value.state,
-                checks: value.checks,
-                observedAt: value.observedAt,
-                ...(value.workflowApprovalsRequired === undefined
-                  ? {}
-                  : { workflowApprovalsRequired: value.workflowApprovalsRequired }),
-              });
-            }
-            recordStats(
-              statsKey,
-              {
-                projectId: value.projectId,
-                repository: value.repository,
-                number: value.number,
-                additions: value.additions,
-                deletions: value.deletions,
-              },
-              yield* Clock.currentTimeMillis,
-            );
-          }),
-        ),
+        Effect.tap((value) => recordDetailRead(key, statsKey, value)),
       );
     },
     {
@@ -3585,21 +3611,20 @@ export const make = Effect.gen(function* () {
         }),
       ),
     );
+  const noteDetail = (input: PullRequestRef, key: string, value: PullRequestDetail) => {
+    if (value.state === "merged") noteMerged(input);
+    const summary = summaryFromDetail(value, lastGoodSummary.peek(key));
+    return noteDetailReading(input, summary).pipe(
+      Effect.andThen(
+        shouldReplaceHeldSummary(key, summary) ? lastGoodSummary.record(key, summary) : Effect.void,
+      ),
+    );
+  };
   const detail: PullRequestService["Service"]["detail"] = (input) => {
     const key = refCacheKey(input);
     // Skip reads older than strict summaries; caching them would preserve regressions without asking the host again.
     const read = Cache.get(detailCache, key).pipe(
-      Effect.tap((value) => {
-        if (value.state === "merged") noteMerged(input);
-        const summary = summaryFromDetail(value, lastGoodSummary.peek(key));
-        return noteDetailReading(input, summary).pipe(
-          Effect.andThen(
-            shouldReplaceHeldSummary(key, summary)
-              ? lastGoodSummary.record(key, summary)
-              : Effect.void,
-          ),
-        );
-      }),
+      Effect.tap((value) => noteDetail(input, key, value)),
     );
     return input.allowStale === false
       ? read.pipe(Effect.tap((value) => lastGoodDetail.record(key, value)))
@@ -3675,6 +3700,108 @@ export const make = Effect.gen(function* () {
         )
       : Cache.get(activityCache, key);
   };
+
+  const agentReadCodec = Schema.fromJsonString(
+    Schema.Struct({ detail: PullRequestDetail, activity: PullRequestActivity }),
+  );
+  const agentReadUncached = (
+    project: SupportedProject,
+    read: NonNullable<PullRequestProviderApi["getChangeRequestRead"]>,
+    input: CredentialRef,
+  ) =>
+    Effect.all(
+      [
+        read({
+          cwd: project.project.workspaceRoot,
+          repository: project.repository,
+          host: project.host,
+          number: input.number,
+          includeCommitStats: false,
+        }).pipe(Effect.mapError(toPullRequestError("detail")), observeRead),
+        viewerOf(project),
+      ],
+      { concurrency: 2 },
+    ).pipe(
+      Effect.map(([{ value, observedAt }, viewer]): PullRequestAgentRead => ({
+        detail: toDetail(project, value.changeRequest, observedAt, viewer),
+        activity: toActivity(value.activity),
+      })),
+    );
+  const agentReadCounts: Record<AgentReadSnapshot, number> = {
+    memory: 0,
+    persisted: 0,
+    host: 0,
+    separate: 0,
+  };
+  // The snapshots are the ones `detail` serves strictly: the in-memory reads expire on the same
+  // TTLs, and a persisted one is at most a minute old and dropped on a turn, an action or a
+  // refresh. Only a read from the host refills the in-memory caches, so their TTL never restarts
+  // on an older snapshot.
+  const agentRead = Effect.fn("PullRequestService.agentRead")(function* (input: CredentialRef) {
+    const key = refCacheKey(input);
+    const heldDetail = yield* Cache.getSuccess(detailCache, key);
+    let heldActivity = yield* Cache.getSuccess(activityCache, key);
+    if (Option.isNone(heldActivity)) heldActivity = yield* Cache.getSuccess(conversationCache, key);
+    let snapshot: AgentReadSnapshot;
+    let value: PullRequestAgentRead;
+    if (Option.isSome(heldDetail) && Option.isSome(heldActivity)) {
+      snapshot = "memory";
+      value = { detail: heldDetail.value, activity: heldActivity.value };
+    } else {
+      const project = yield* requireProject(input);
+      const read = project.api.getChangeRequestRead;
+      if (read === undefined) {
+        snapshot = "separate";
+        value = yield* Effect.all(
+          {
+            detail: detail({ ...input, allowStale: false }),
+            activity: activity(input, { includeCommitStats: false }),
+          },
+          { concurrency: "unbounded" },
+        );
+      } else {
+        const statsKey = statsCacheKey(key);
+        let fromHost = false;
+        value = yield* persistedRead(
+          input,
+          "agentRead",
+          agentReadCodec,
+          agentReadUncached(project, read, input).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                fromHost = true;
+              }),
+            ),
+          ),
+        );
+        snapshot = fromHost ? "host" : "persisted";
+        if (fromHost) {
+          yield* recordDetailRead(key, statsKey, value.detail);
+          yield* Cache.set(detailCache, key, value.detail);
+          yield* Cache.set(conversationCache, key, value.activity);
+        }
+      }
+    }
+    if (snapshot !== "separate") {
+      yield* noteDetail(input, key, value.detail);
+      yield* lastGoodDetail.record(key, value.detail);
+    }
+    agentReadCounts[snapshot] += 1;
+    const now = yield* Clock.currentTimeMillis;
+    yield* Effect.annotateCurrentSpan({
+      "pullRequest.snapshot": snapshot,
+      ...(value.detail.observedAt === undefined
+        ? {}
+        : { "pullRequest.snapshotAgeMs": Math.max(0, now - value.detail.observedAt) }),
+      "pullRequest.snapshotHits": agentReadCounts.memory + agentReadCounts.persisted,
+      "pullRequest.snapshotReads":
+        agentReadCounts.memory +
+        agentReadCounts.persisted +
+        agentReadCounts.host +
+        agentReadCounts.separate,
+    });
+    return value;
+  });
 
   const diffCache = yield* Cache.makeWith(
     (key: string) => {
@@ -4272,6 +4399,7 @@ export const make = Effect.gen(function* () {
       Cache.get(watchFingerprintCache, refCacheKey(input)),
     ),
     activity: credentialCached(activity),
+    agentRead: credentialCached(agentRead),
     changes,
     servesProject,
     addressedProject,

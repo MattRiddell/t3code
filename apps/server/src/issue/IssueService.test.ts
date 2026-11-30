@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as TestClock from "effect/testing/TestClock";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import {
   IssueTrackerAccountId,
@@ -622,6 +623,81 @@ describe("IssueService", () => {
       });
       expect(listed).toEqual(["acme/web"]);
       expect(through.entries.map((entry) => entry.key)).toEqual(["4"]);
+    }),
+  );
+
+  it.effect("remembers a missing link key for a day and names the repository it searched", () =>
+    Effect.gen(function* () {
+      const reads: string[] = [];
+      const answers = new Map<string, "missing" | "limited">([
+        ["404", "missing"],
+        ["405", "limited"],
+      ]);
+      const service = yield* makeService({
+        projects: [project({ id: "web", repository: "acme/web" })],
+        trackers: [
+          fakeTracker({
+            getIssueLink: (input) =>
+              Effect.gen(function* () {
+                reads.push(`${input.scope}#${input.key}`);
+                const answer = answers.get(input.key);
+                if (answer === undefined) {
+                  return { displayKey: `#${input.key}`, title: "Found", url: "https://x/1" };
+                }
+                return yield* new IssueTrackerError({
+                  tracker: GITHUB,
+                  operation: "getIssue",
+                  reason: answer === "missing" ? "not-found" : "rate-limited",
+                  detail:
+                    answer === "missing"
+                      ? "GitHub could not find the requested issue."
+                      : "Slow down.",
+                });
+              }),
+            comment: () => Effect.void,
+          }),
+        ],
+      });
+      const ref = (key: string) => ({
+        projectId: "web" as ProjectId,
+        tracker: GITHUB,
+        scope: "acme/web",
+        key,
+      });
+
+      const missing = yield* service.linkMetadata(ref("404")).pipe(Effect.flip);
+      expect(missing).toMatchObject({
+        _tag: "IssueOperationError",
+        reason: "not-found",
+        detail: "No issue 404 was found in acme/web on github.com.",
+      });
+      // The second ask for the same missing key is answered without a read.
+      expect(yield* service.linkMetadata(ref("404")).pipe(Effect.flip)).toMatchObject({
+        reason: "not-found",
+      });
+      expect(reads).toEqual(["acme/web#404"]);
+
+      // Neither a found issue nor another failure is kept.
+      yield* service.linkMetadata(ref("1"));
+      yield* service.linkMetadata(ref("1"));
+      yield* service.linkMetadata(ref("405")).pipe(Effect.flip);
+      yield* service.linkMetadata(ref("405")).pipe(Effect.flip);
+      expect(reads.slice(1)).toEqual(["acme/web#1", "acme/web#1", "acme/web#405", "acme/web#405"]);
+
+      // A day later the key is read again.
+      reads.length = 0;
+      yield* TestClock.adjust("23 hours");
+      yield* service.linkMetadata(ref("404")).pipe(Effect.flip);
+      expect(reads).toEqual([]);
+      yield* TestClock.adjust("1 hour");
+      yield* service.linkMetadata(ref("404")).pipe(Effect.flip);
+      expect(reads).toEqual(["acme/web#404"]);
+
+      // A write to the key here clears the remembered miss.
+      yield* service.comment({ ...ref("404"), body: "now it exists" });
+      answers.delete("404");
+      expect((yield* service.linkMetadata(ref("404"))).title).toBe("Found");
+      expect(reads).toEqual(["acme/web#404", "acme/web#404"]);
     }),
   );
 });

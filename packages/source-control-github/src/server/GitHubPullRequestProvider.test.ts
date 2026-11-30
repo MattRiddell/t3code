@@ -1,7 +1,8 @@
-import { describe, expect, it } from "@effect/vitest";
+import { assert, describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
 import * as TestClock from "effect/testing/TestClock";
 import { SourceControlProviderKind, type PullRequestReaction } from "@t3tools/contracts";
 
@@ -1200,5 +1201,123 @@ describe("listChangeRequestsAcross", () => {
       yield* read(across);
       expect(checks).toEqual(["acme/docs", "acme/docs"]);
     }),
+  );
+});
+
+describe("getChangeRequestRead", () => {
+  const threadComments: GitHubReviewThreadComments = {
+    comments: [],
+    dismissalsByReviewId: new Map([["PRR_1", "Superseded by a new push"]]),
+    reviewThreads: [],
+    commentCount: 0,
+    truncated: false,
+    reviewThreadsTruncated: false,
+    reactions: [],
+    reactionsById: new Map(),
+    editedAtById: new Map(),
+    reviewers: [],
+    avatarsByLogin: new Map(),
+    botLogins: new Set(),
+    commits: [],
+    viewer: { canUpdate: true, didAuthor: false },
+  };
+  const activity = {
+    author: null,
+    comments: [
+      {
+        id: "PRR_1",
+        kind: "review" as const,
+        author: { login: "reviewer", name: null, avatarUrl: null },
+        body: "",
+        createdAt: "2026-07-03T00:00:00Z",
+        url: null,
+        path: null,
+        reviewState: "DISMISSED",
+      },
+    ],
+    commits: [],
+    truncated: false,
+  };
+  const layerFor = (
+    threads: GitHubPullRequestApi.GitHubPullRequestAgentRead["threads"],
+    reads: Array<string>,
+  ) =>
+    Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({
+      revalidateChecks: (_input, read) => read,
+      getPullRequestAgentRead: () =>
+        Effect.sync(() => reads.push("agentRead")).pipe(
+          Effect.as({ detail: openDetail, activity, threads }),
+        ),
+      listUnfinishedWorkflowRuns: () => Effect.succeed([]),
+      listWorkflowRunsRequiringApproval: () => Effect.succeed([]),
+      getPullRequestDetail: () => Effect.die("Unexpected detail read"),
+      getPullRequestActivity: () => Effect.die("Unexpected activity read"),
+      listReviewThreadComments: () => Effect.die("Unexpected thread read"),
+    });
+  const readBoth = Effect.gen(function* () {
+    const provider = yield* make;
+    assert.ok(provider.getChangeRequestRead !== undefined);
+    return yield* provider.getChangeRequestRead({
+      cwd: "/w",
+      repository: "acme/web",
+      host: "github.com",
+      number: 7,
+      includeCommitStats: false,
+    });
+  });
+
+  it.effect("maps the detail and activity from the one combined API read", () => {
+    const reads: Array<string> = [];
+    return readBoth.pipe(
+      Effect.map(({ changeRequest, activity: read }) => {
+        expect(reads).toEqual(["agentRead"]);
+        expect(changeRequest).toMatchObject({ number: 7, headSha: "abc123" });
+        expect(read.comments[0]?.body).toBe("Superseded by a new push");
+        expect(read.reviewThreadsTruncated).toBe(false);
+      }),
+      Effect.provide(layerFor(Result.succeed(threadComments), reads)),
+    );
+  });
+
+  it.effect("keeps the read with truncated threads when the thread pages fail otherwise", () =>
+    readBoth.pipe(
+      Effect.map(({ activity: read }) => {
+        expect(read.reviewThreads).toEqual([]);
+        expect(read.reviewThreadsTruncated).toBe(true);
+      }),
+      Effect.provide(
+        layerFor(
+          Result.fail(
+            new GitHubRequestPolicy.GitHubApiResponseError({
+              host: "github.com",
+              operation: "listReviewThreadComments",
+              status: 500,
+            }),
+          ),
+          [],
+        ),
+      ),
+    ),
+  );
+
+  it.effect("fails rate-limited when the thread pages hit a rate limit", () =>
+    readBoth.pipe(
+      Effect.flip,
+      Effect.map((failure) =>
+        expect(failure).toMatchObject({ reason: "rate-limited", retryAt: 1_900_000_000_000 }),
+      ),
+      Effect.provide(
+        layerFor(
+          Result.fail(
+            new GitHubRequestPolicy.GitHubApiRateLimitError({
+              host: "github.com",
+              operation: "listReviewThreadComments",
+              retryAt: 1_900_000_000_000,
+            }),
+          ),
+          [],
+        ),
+      ),
+    ),
   );
 });

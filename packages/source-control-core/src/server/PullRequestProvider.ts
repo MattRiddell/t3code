@@ -489,6 +489,23 @@ export interface PullRequestProviderApi {
     },
   ) => Effect.Effect<ProviderChangeRequestActivity, PullRequestProviderError>;
 
+  /**
+   * `getChangeRequest` and `getChangeRequestActivity` in one host read where the host can
+   * combine them; an absent method makes callers read the two separately.
+   */
+  readonly getChangeRequestRead?: (
+    input: ProviderRepositoryRef & {
+      readonly number: number;
+      readonly includeCommitStats?: boolean;
+    },
+  ) => Effect.Effect<
+    {
+      readonly changeRequest: ProviderChangeRequestDetail;
+      readonly activity: ProviderChangeRequestActivity;
+    },
+    PullRequestProviderError
+  >;
+
   readonly getReviewThreadComments?: (
     input: ProviderRepositoryRef & {
       readonly number: number;

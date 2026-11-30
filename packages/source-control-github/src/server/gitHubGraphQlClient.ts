@@ -61,7 +61,12 @@ export const isNotFoundOnly = (error: unknown): boolean =>
         path.slice(1).every((segment) => typeof segment === "number") ||
         (path.length === 2 &&
           path[0] === "repository" &&
-          (path[1] === "pullRequest" || path[1] === "issueOrPullRequest"))),
+          (path[1] === "pullRequest" ||
+            path[1] === "issueOrPullRequest" ||
+            // The agent read's aliases of `pullRequest` (pullRequestAgentReads.graphql).
+            path[1] === "detail" ||
+            path[1] === "activity" ||
+            path[1] === "threads"))),
   );
 
 /** GitHub's message for each error in an answer, with the field it names. */

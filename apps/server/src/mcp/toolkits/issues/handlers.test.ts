@@ -442,4 +442,40 @@ describe("issue toolkit handlers", () => {
       expect(unlinked.wasLinked).toBe(true);
     }),
   );
+
+  it.effect("relinks a key the thread already has without reading the tracker", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness(
+        [
+          {
+            tracker: GITHUB,
+            host: "github.com",
+            scope: "t3tools/t3code",
+            key: "7",
+            projectId: PROJECT_ID,
+            url: detail.url,
+            source: "manual",
+            linkedAt: "2026-08-10T00:00:00.000Z",
+            displayKey: "#7",
+            title: "Seven",
+          },
+        ],
+        Layer.mock(IssueService.IssueService)({
+          linkMetadata: () => Effect.die("the tracker was read"),
+          projectScope: (projectId) =>
+            Effect.succeed({
+              projectId,
+              tracker: GITHUB,
+              host: "github.com",
+              scope: "t3tools/t3code",
+            }),
+        }),
+      );
+      const result = yield* harness.call("link_issue", { key: "7" });
+      expect(result.url).toBe(detail.url);
+      expect(yield* Ref.get(harness.links)).toMatchObject([
+        { url: detail.url, displayKey: "#7", title: "Seven", source: "agent" },
+      ]);
+    }),
+  );
 });

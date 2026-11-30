@@ -1133,6 +1133,299 @@ layer("GitHubPullRequestApi.layer", (it) => {
     }),
   );
 
+  const agentAnswer = (
+    options: {
+      readonly comments?: ReadonlyArray<Record<string, unknown>>;
+      readonly commentsCursor?: string | null;
+      readonly threads?: ReadonlyArray<Record<string, unknown>>;
+      readonly threadsCursor?: string | null;
+      readonly errors?: ReadonlyArray<Record<string, unknown>>;
+      readonly compare?: unknown;
+    } = {},
+  ) => {
+    const { pullRequest, ...repositoryFields } = coreResponse().data.repository;
+    const threads = JSON.parse(
+      reviewThreadsPage(options.threads ?? [], options.threadsCursor ?? null),
+    ) as { data: { repository: { pullRequest: Record<string, unknown> } } };
+    return encodeJson({
+      data: {
+        viewer: { login: "viewer" },
+        repository: {
+          ...repositoryFields,
+          detail: {
+            ...pullRequest,
+            ...(options.compare === undefined ? {} : { baseRef: { compare: options.compare } }),
+          },
+          activity: {
+            author: null,
+            commits: { nodes: [] },
+            comments: {
+              nodes: options.comments ?? [],
+              pageInfo:
+                (options.commentsCursor ?? null) === null
+                  ? lastPage
+                  : { hasNextPage: true, endCursor: options.commentsCursor },
+            },
+            reviews: { nodes: [], pageInfo: lastPage },
+          },
+          threads: threads.data.repository.pullRequest,
+        },
+      },
+      ...(options.errors === undefined ? {} : { errors: options.errors }),
+    });
+  };
+  const remark = (id: string, createdAt: string) => ({
+    id,
+    body: id,
+    createdAt,
+    lastEditedAt: null,
+    url: `https://github.com/acme/web/pull/7#${id}`,
+    isMinimized: false,
+    author: null,
+  });
+  const operationNames = () =>
+    mockedExecute.mock.calls.flatMap(([call]) =>
+      call.kind === "graphql" ? [call.operationName] : [],
+    );
+
+  it.effect("reads the detail, activity and first thread page in one document", () =>
+    Effect.gen(function* () {
+      mockedExecute.mockReturnValue(
+        Effect.succeed(
+          output(
+            agentAnswer({
+              comments: [remark("IC_1", "2026-07-03T00:00:00Z")],
+              threads: [thread("T1", "c1")],
+            }),
+          ),
+        ),
+      );
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+
+      const read = yield* cli.getPullRequestAgentRead({
+        ...pullRequestInput,
+        repository: "acme/agent-one",
+      });
+
+      expect(operationNames()).toEqual(["PullRequestAgentRead"]);
+      expect(variablesOf("PullRequestAgentRead")).toEqual([
+        expect.objectContaining({
+          owner: "acme",
+          name: "agent-one",
+          number: 7,
+          headRef: "refs/pull/7/head",
+          detailReviewers: 100,
+          threadReviewers: 50,
+        }),
+      ]);
+      expect(read.detail).toMatchObject({ headSha: "abc123", comparison: { behindBy: 2 } });
+      expect(read.activity.comments.map((comment) => comment.id)).toEqual(["IC_1"]);
+      expect(read.activity.truncated).toBe(false);
+      assert.ok(Result.isSuccess(read.threads));
+      expect(read.threads.success.comments.map((comment) => comment.id)).toEqual(["c1"]);
+      expect(read.threads.success.truncated).toBe(false);
+    }),
+  );
+
+  it.effect("keeps one document when the pull request has no pull ref to compare", () =>
+    Effect.gen(function* () {
+      mockedExecute.mockReturnValue(
+        Effect.succeed(
+          output(
+            agentAnswer({
+              compare: null,
+              errors: [
+                { ...unresolvedPullRef, path: ["repository", "detail", "baseRef", "compare"] },
+              ],
+            }),
+          ),
+        ),
+      );
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+
+      const read = yield* cli.getPullRequestAgentRead({
+        ...pullRequestInput,
+        repository: "acme/agent-no-ref",
+      });
+
+      expect(operationNames()).toEqual(["PullRequestAgentRead"]);
+      expect(read.detail).toMatchObject({ headSha: "abc123", comparison: null });
+    }),
+  );
+
+  it.effect("reads the three parts separately after an answer with only field errors", () =>
+    Effect.gen(function* () {
+      mockedExecute.mockImplementation((call) => {
+        if (call.kind !== "graphql") return Effect.succeed(output("{}"));
+        if (call.operationName === "PullRequestAgentRead") {
+          return Effect.succeed(
+            output(
+              agentAnswer({
+                errors: [
+                  {
+                    ...refusedReviewer,
+                    path: ["repository", "detail", "reviewRequests", "nodes", 0],
+                  },
+                ],
+              }),
+            ),
+          );
+        }
+        if (call.operationName === "ReviewThreads") {
+          return Effect.succeed(output(reviewThreadsPage([thread("T9", "c9")], null)));
+        }
+        if (call.operationName === "PullRequestActivity") {
+          return Effect.succeed(
+            output(
+              encodeJson({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      author: null,
+                      commits: { nodes: [] },
+                      comments: { nodes: [], pageInfo: lastPage },
+                      reviews: { nodes: [], pageInfo: lastPage },
+                    },
+                  },
+                },
+              }),
+            ),
+          );
+        }
+        return Effect.succeed(output(encodeJson(coreResponse({ headRefOid: "def456" }))));
+      });
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+
+      const read = yield* cli.getPullRequestAgentRead({
+        ...pullRequestInput,
+        repository: "acme/agent-partial",
+      });
+
+      expect(operationNames()[0]).toBe("PullRequestAgentRead");
+      expect(operationNames().slice(1).toSorted()).toEqual([
+        "PullRequestActivity",
+        "PullRequestCore",
+        "ReviewThreads",
+      ]);
+      expect(read.detail.headSha).toBe("def456");
+      assert.ok(Result.isSuccess(read.threads));
+      expect(read.threads.success.comments.map((comment) => comment.id)).toEqual(["c9"]);
+    }),
+  );
+
+  it.effect.each([
+    {
+      name: "a rate limit, even with the pull request in the answer",
+      answer: () =>
+        agentAnswer({ errors: [{ message: "API rate limit exceeded", type: "RATE_LIMITED" }] }),
+      tag: "GitHubApiRateLimitError",
+    },
+    {
+      name: "an auth failure on the repository",
+      answer: () =>
+        encodeJson({
+          data: { viewer: { login: "viewer" }, repository: null },
+          errors: [
+            {
+              type: "FORBIDDEN",
+              message: "Resource not accessible by integration",
+              path: ["repository"],
+            },
+          ],
+        }),
+      tag: "GitHubApiResponseError",
+    },
+    {
+      name: "an answer with no pull request",
+      answer: () => {
+        const { pullRequest: _, ...repositoryFields } = coreResponse().data.repository;
+        return encodeJson({
+          data: {
+            viewer: { login: "viewer" },
+            repository: { ...repositoryFields, detail: null, activity: null, threads: null },
+          },
+          errors: ["detail", "activity", "threads"].map((alias) => ({
+            type: "NOT_FOUND",
+            message: "Could not resolve to a PullRequest with the number of 7.",
+            path: ["repository", alias],
+          })),
+        });
+      },
+      tag: "GitHubApiNotFoundError",
+    },
+  ])("sends no separate reads after $name", ({ name, answer, tag }) =>
+    Effect.gen(function* () {
+      mockedExecute.mockReturnValue(Effect.succeed(output(answer())));
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+
+      const error = yield* Effect.flip(
+        cli.getPullRequestAgentRead({
+          ...pullRequestInput,
+          host: `github-agent-${name.replaceAll(" ", "-").replaceAll(",", "")}.test`,
+        }),
+      );
+
+      expect(error._tag).toBe(tag);
+      expect(operationNames()).toEqual(["PullRequestAgentRead"]);
+    }),
+  );
+
+  it.effect("reads later pages from the one document's cursors", () =>
+    Effect.gen(function* () {
+      mockedExecute.mockImplementation((call) => {
+        if (call.kind !== "graphql") return Effect.succeed(output("{}"));
+        if (call.operationName === "PullRequestAgentRead") {
+          return Effect.succeed(
+            output(
+              agentAnswer({
+                comments: [remark("IC_2", "2026-07-04T00:00:00Z")],
+                commentsCursor: "comments-1",
+                threads: [thread("T1", "c1")],
+                threadsCursor: "threads-1",
+              }),
+            ),
+          );
+        }
+        if (call.operationName === "ReviewThreadPages") {
+          return Effect.succeed(output(reviewThreadsPage([thread("T2", "c2")], null)));
+        }
+        return Effect.succeed(
+          output(
+            encodeJson({
+              data: {
+                repository: {
+                  pullRequest: {
+                    comments: {
+                      nodes: [remark("IC_1", "2026-07-03T00:00:00Z")],
+                      pageInfo: lastPage,
+                    },
+                    reviews: { nodes: [], pageInfo: lastPage },
+                  },
+                },
+              },
+            }),
+          ),
+        );
+      });
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+
+      const read = yield* cli.getPullRequestAgentRead({
+        ...pullRequestInput,
+        repository: "acme/agent-pages",
+      });
+
+      expect(variablesOf("PullRequestActivity")).toEqual([
+        expect.objectContaining({ head: false, commentsAfter: "comments-1", withReviews: false }),
+      ]);
+      expect(variablesOf("ReviewThreadPages")).toEqual([
+        expect.objectContaining({ after: "threads-1" }),
+      ]);
+      expect(read.activity.comments.map((comment) => comment.id)).toEqual(["IC_1", "IC_2"]);
+      assert.ok(Result.isSuccess(read.threads));
+      expect(read.threads.success.comments.map((comment) => comment.id)).toEqual(["c1", "c2"]);
+    }),
+  );
+
   it.effect("loads the complete hover card with one GraphQL request", () =>
     Effect.gen(function* () {
       mockedExecute.mockReturnValueOnce(

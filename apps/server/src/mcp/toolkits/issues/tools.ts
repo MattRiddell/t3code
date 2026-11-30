@@ -340,7 +340,7 @@ const SetIssueStateTool = Tool.make("set_issue_state", {
 
 const LinkIssueTool = Tool.make("link_issue", {
   description:
-    "Link an issue to a thread so T3 Code shows it beside the thread. Link every issue you work on or file.",
+    "Link a GitHub issue (or an issue in the project's own tracker) to a thread so T3 Code shows it beside the thread. Link every issue you work on or file. A board task or ticket is not a GitHub issue: do not pass its number here.",
   parameters: Schema.Struct({ ...IssueTargetInput.fields, ...ThreadTargetInput.fields }),
   success: LinkIssueResult,
   failure: IssueToolError,

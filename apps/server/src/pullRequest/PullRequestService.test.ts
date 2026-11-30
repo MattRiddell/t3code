@@ -4,6 +4,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as KeyValueStore from "effect/persistence/KeyValueStore";
 import { assert, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -320,6 +321,14 @@ const sshAliasHost = {
       : Effect.succeed(null),
 } as SourceControlProvider["Service"];
 
+const readCacheLayer = Layer.effect(
+  PullRequestReadCache.PullRequestReadCache,
+  PullRequestReadCache.make,
+).pipe(
+  Layer.provide(KeyValueStore.layerMemory),
+  Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
+
 function makeService(input: {
   readonly settings?: ServerSettings;
   readonly projects: ReadonlyArray<OrchestrationProjectShell>;
@@ -327,6 +336,7 @@ function makeService(input: {
   readonly resolveHandle?: SourceControlProviderRegistry.SourceControlProviderRegistry["Service"]["resolveHandle"];
   readonly resolveRepositoryIdentity?: RepositoryIdentityResolver.RepositoryIdentityResolver["Service"]["resolve"];
   readonly onProjectRead?: () => void;
+  readonly readCache?: PullRequestReadCache.PullRequestReadCache["Service"];
 }) {
   // Build in the test scope; per-call Effect.provide would close the marks database on service acquisition.
   return Effect.flatMap(
@@ -367,10 +377,9 @@ function makeService(input: {
         }),
         SourceControlRateLimit.layer,
         PullRequestFilesViewed.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
-        Layer.effect(PullRequestReadCache.PullRequestReadCache, PullRequestReadCache.make).pipe(
-          Layer.provide(KeyValueStore.layerMemory),
-          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-        ),
+        input.readCache === undefined
+          ? readCacheLayer
+          : Layer.succeed(PullRequestReadCache.PullRequestReadCache, input.readCache),
       ),
     ),
     (context) => Effect.provideContext(PullRequestService.make, context),
@@ -5609,4 +5618,201 @@ it.effect.each(["expiry", "commit expiry", "cache hit", "commit cache hit", "ref
       assert.strictEqual(error.reason, "not-found");
       assert.strictEqual(diffReads, 2);
     }),
+);
+
+const agentReadProject = project({
+  id: "p1",
+  title: "web",
+  workspaceRoot: "/w",
+  repository: "acme/web",
+});
+const agentReadRef = { projectId: "p1" as ProjectId, repository: "acme/web", number: 1 };
+const combinedReadProvider = (reads: { combined: number; separate: number }) =>
+  fakePullRequestProvider(SourceControlProviderKind.make("github"), {
+    getChangeRequestRead: () =>
+      Effect.sync(() => {
+        reads.combined += 1;
+        return {
+          changeRequest: { ...hostedChangeRequest("Body"), headSha: `head-${reads.combined}` },
+          activity: {
+            comments: [],
+            commentCount: 0,
+            commentsTruncated: false,
+            reviewThreads: [],
+            commits: [],
+          },
+        };
+      }),
+    getChangeRequest: () =>
+      Effect.sync(() => {
+        reads.separate += 1;
+        return hostedChangeRequest("Body");
+      }),
+    getChangeRequestActivity: () =>
+      Effect.sync(() => {
+        reads.separate += 1;
+        return {
+          comments: [],
+          commentCount: 0,
+          commentsTruncated: false,
+          reviewThreads: [],
+          commits: [],
+        };
+      }),
+  });
+
+it.effect("serves an agent's repeat read from memory after one combined host read", () =>
+  Effect.gen(function* () {
+    const reads = { combined: 0, separate: 0 };
+    const service = yield* makeService({
+      projects: [agentReadProject],
+      providers: [combinedReadProvider(reads)],
+    });
+
+    const first = yield* service.agentRead(agentReadRef);
+    const second = yield* service.agentRead(agentReadRef);
+    const detail = yield* service.detail({ ...agentReadRef, allowStale: false });
+
+    expect(reads).toEqual({ combined: 1, separate: 0 });
+    expect(first.detail.headSha).toBe("head-1");
+    expect(second.detail.headSha).toBe("head-1");
+    expect(detail.headSha).toBe("head-1");
+    expect(second.activity.commentCount).toBe(0);
+  }),
+);
+
+it.effect("serves an agent's read from the detail and activity the server already holds", () =>
+  Effect.gen(function* () {
+    const reads = { combined: 0, separate: 0 };
+    const service = yield* makeService({
+      projects: [agentReadProject],
+      providers: [combinedReadProvider(reads)],
+    });
+
+    const detail = yield* service.detail({ ...agentReadRef, allowStale: false });
+    yield* service.activity(agentReadRef, { includeCommitStats: false });
+    const read = yield* service.agentRead(agentReadRef);
+
+    expect(reads).toEqual({ combined: 0, separate: 2 });
+    expect(read.detail.headSha).toBe(detail.headSha);
+  }),
+);
+
+it.effect("reads the host again after a refresh drops the agent's snapshot", () =>
+  Effect.gen(function* () {
+    const reads = { combined: 0, separate: 0 };
+    const service = yield* makeService({
+      projects: [agentReadProject],
+      providers: [combinedReadProvider(reads)],
+    });
+
+    yield* service.agentRead(agentReadRef);
+    yield* service.invalidate({ reference: agentReadRef });
+    const after = yield* service.agentRead(agentReadRef);
+
+    expect(reads.combined).toBe(2);
+    expect(after.detail.headSha).toBe("head-2");
+  }),
+);
+
+it.effect("does not keep an agent read that a refresh overtook", () =>
+  Effect.gen(function* () {
+    const reads = { combined: 0, separate: 0 };
+    const readStarted = yield* Deferred.make<void>();
+    const releaseRead = yield* Deferred.make<void>();
+    const provider = combinedReadProvider(reads);
+    const service = yield* makeService({
+      projects: [agentReadProject],
+      // Without a persisted cache, nothing makes the refresh wait for the read in flight.
+      readCache: PullRequestReadCache.PullRequestReadCache.of({
+        get: (_key, lookup) => lookup,
+        invalidate: () => Effect.void,
+      }),
+      providers: [
+        {
+          ...provider,
+          getChangeRequestRead: (input) =>
+            reads.combined > 0
+              ? provider.getChangeRequestRead!(input)
+              : Deferred.succeed(readStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseRead)),
+                  Effect.andThen(provider.getChangeRequestRead!(input)),
+                ),
+        },
+      ],
+    });
+
+    const overtaken = yield* Effect.forkChild(service.agentRead(agentReadRef));
+    yield* Deferred.await(readStarted);
+    const refresh = yield* service
+      .invalidate({ reference: agentReadRef })
+      .pipe(Effect.forkChild({ startImmediately: true }));
+    yield* Deferred.succeed(releaseRead, undefined);
+    expect((yield* Fiber.join(overtaken)).detail.headSha).toBe("head-1");
+    yield* Fiber.join(refresh);
+
+    const detail = yield* service.detail({ ...agentReadRef, allowStale: false });
+    const read = yield* service.agentRead(agentReadRef);
+
+    expect(detail.headSha).not.toBe("head-1");
+    expect(read.detail.headSha).not.toBe("head-1");
+  }),
+);
+
+it.effect("serves the persisted snapshot for a minute, then reads the host", () =>
+  Effect.gen(function* () {
+    const reads = { combined: 0, separate: 0 };
+    const context = yield* Layer.build(readCacheLayer);
+    const readCache = Context.get(context, PullRequestReadCache.PullRequestReadCache);
+    const serviceWith = makeService({
+      projects: [agentReadProject],
+      providers: [combinedReadProvider(reads)],
+      readCache,
+    });
+
+    yield* (yield* serviceWith).agentRead(agentReadRef);
+    // A restarted server has no memory snapshot but keeps the persisted one.
+    const restarted = yield* (yield* serviceWith).agentRead(agentReadRef);
+    expect(reads.combined).toBe(1);
+    expect(restarted.detail.headSha).toBe("head-1");
+
+    yield* TestClock.adjust("61 seconds");
+    const later = yield* (yield* serviceWith).agentRead(agentReadRef);
+    expect(reads.combined).toBe(2);
+    expect(later.detail.headSha).toBe("head-2");
+  }),
+);
+
+it.effect("reads detail and activity separately from a provider with no combined read", () =>
+  Effect.gen(function* () {
+    let reads = 0;
+    const service = yield* makeService({
+      projects: [agentReadProject],
+      providers: [
+        fakePullRequestProvider(SourceControlProviderKind.make("github"), {
+          getChangeRequest: () =>
+            Effect.sync(() => {
+              reads += 1;
+              return hostedChangeRequest("Body");
+            }),
+          getChangeRequestActivity: () =>
+            Effect.sync(() => {
+              reads += 1;
+              return {
+                comments: [],
+                commentCount: 0,
+                commentsTruncated: false,
+                reviewThreads: [],
+                commits: [],
+              };
+            }),
+        }),
+      ],
+    });
+
+    const read = yield* service.agentRead(agentReadRef);
+
+    expect(reads).toBe(2);
+    expect(read.detail.number).toBe(1);
+  }),
 );

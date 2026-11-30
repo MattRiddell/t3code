@@ -6,6 +6,7 @@ import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Hash from "effect/Hash";
 import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
 import type {
   PullRequestActor,
   PullRequestCapabilities,
@@ -27,6 +28,7 @@ import {
 import type { GitHubCredentialSource } from "./GitHubCredentials.ts";
 import type {
   GitHubRepositoryAccess,
+  GitHubReviewThreadComments,
   GitHubViewerAccess,
   GitHubWorkflowRunApproval,
 } from "./gitHubPullRequestJson.ts";
@@ -348,69 +350,232 @@ export const make = Effect.gen(function* () {
       cause: error,
     });
 
-  const readChecks = (input: ProviderRepositoryRef & { readonly number: number }) =>
-    cli.getPullRequestDetail(input).pipe(
-      Effect.flatMap((pullRequest) =>
-        (pullRequest.state !== "open"
-          ? Effect.succeed({
-              runs: [] as ReadonlyArray<GitHubWorkflowRunApproval>,
-              unavailable: false,
+  /** The detail with the head's workflow runs that wait on approval or have not finished. */
+  const withWorkflowRuns = (
+    input: ProviderRepositoryRef & { readonly number: number },
+    pullRequest: GitHubPullRequestApi.GitHubPullRequestAgentRead["detail"],
+  ) =>
+    (pullRequest.state !== "open"
+      ? Effect.succeed({
+          runs: [] as ReadonlyArray<GitHubWorkflowRunApproval>,
+          unavailable: false,
+        })
+      : pullRequest.headSha == null || pullRequest.headRepositoryOwner == null
+        ? Effect.succeed({
+            runs: [] as ReadonlyArray<GitHubWorkflowRunApproval>,
+            unavailable: true,
+          })
+        : cli
+            .listWorkflowRunsRequiringApproval({
+              ...input,
+              headSha: pullRequest.headSha,
+              headBranch: pullRequest.headBranch,
+              headRepositoryOwner: pullRequest.headRepositoryOwner,
+              isCrossRepository: pullRequest.isCrossRepository === true,
             })
-          : pullRequest.headSha == null || pullRequest.headRepositoryOwner == null
-            ? Effect.succeed({
-                runs: [] as ReadonlyArray<GitHubWorkflowRunApproval>,
-                unavailable: true,
-              })
-            : cli
-                .listWorkflowRunsRequiringApproval({
-                  ...input,
-                  headSha: pullRequest.headSha,
-                  headBranch: pullRequest.headBranch,
-                  headRepositoryOwner: pullRequest.headRepositoryOwner,
-                  isCrossRepository: pullRequest.isCrossRepository === true,
-                })
-                .pipe(
-                  Effect.matchEffect({
-                    onFailure: (error) =>
-                      error._tag === "GitHubApiRateLimitError" ||
-                      error._tag === "SourceControlRateLimitPausedError"
-                        ? Effect.fail(error)
-                        : Effect.succeed({
-                            runs: [] as ReadonlyArray<GitHubWorkflowRunApproval>,
-                            unavailable: true,
-                          }),
-                    onSuccess: (runs) => Effect.succeed({ runs, unavailable: false }),
-                  }),
-                )
-        ).pipe(
-          Effect.zip(
-            pullRequest.state !== "open" || pullRequest.headSha == null
-              ? Effect.succeed([] as ReadonlyArray<GitHubWorkflowRunApproval>)
-              : cli.listUnfinishedWorkflowRuns({ ...input, headSha: pullRequest.headSha }).pipe(
-                  Effect.catchIf(
-                    (error) =>
-                      error._tag !== "GitHubApiRateLimitError" &&
-                      error._tag !== "SourceControlRateLimitPausedError",
-                    () => Effect.succeed([] as ReadonlyArray<GitHubWorkflowRunApproval>),
-                  ),
-                ),
-            { concurrent: true },
-          ),
-          Effect.map(([workflowApprovals, unfinishedRuns]) => ({
-            ...pullRequest,
-            author: withAvatar(pullRequest.author, new Map(), input.host),
-            checks: withWorkflowApprovals(
-              withUnfinishedWorkflowRuns(pullRequest.checks, unfinishedRuns),
-              workflowApprovals.runs,
-              workflowApprovals.unavailable,
+            .pipe(
+              Effect.matchEffect({
+                onFailure: (error) =>
+                  error._tag === "GitHubApiRateLimitError" ||
+                  error._tag === "SourceControlRateLimitPausedError"
+                    ? Effect.fail(error)
+                    : Effect.succeed({
+                        runs: [] as ReadonlyArray<GitHubWorkflowRunApproval>,
+                        unavailable: true,
+                      }),
+                onSuccess: (runs) => Effect.succeed({ runs, unavailable: false }),
+              }),
+            )
+    ).pipe(
+      Effect.zip(
+        pullRequest.state !== "open" || pullRequest.headSha == null
+          ? Effect.succeed([] as ReadonlyArray<GitHubWorkflowRunApproval>)
+          : cli.listUnfinishedWorkflowRuns({ ...input, headSha: pullRequest.headSha }).pipe(
+              Effect.catchIf(
+                (error) =>
+                  error._tag !== "GitHubApiRateLimitError" &&
+                  error._tag !== "SourceControlRateLimitPausedError",
+                () => Effect.succeed([] as ReadonlyArray<GitHubWorkflowRunApproval>),
+              ),
             ),
-            ...(workflowApprovals.unavailable
-              ? {}
-              : { workflowApprovalsRequired: workflowApprovals.runs.length }),
-          })),
-        ),
+        { concurrent: true },
       ),
+      Effect.map(([workflowApprovals, unfinishedRuns]) => ({
+        ...pullRequest,
+        author: withAvatar(pullRequest.author, new Map(), input.host),
+        checks: withWorkflowApprovals(
+          withUnfinishedWorkflowRuns(pullRequest.checks, unfinishedRuns),
+          workflowApprovals.runs,
+          workflowApprovals.unavailable,
+        ),
+        ...(workflowApprovals.unavailable
+          ? {}
+          : { workflowApprovalsRequired: workflowApprovals.runs.length }),
+      })),
     );
+
+  const readChecks = (input: ProviderRepositoryRef & { readonly number: number }) =>
+    cli
+      .getPullRequestDetail(input)
+      .pipe(Effect.flatMap((pullRequest) => withWorkflowRuns(input, pullRequest)));
+
+  const toChangeRequestDetail = (
+    input: { readonly host: string },
+    pullRequest: GitHubPullRequestApi.GitHubPullRequestAgentRead["detail"],
+  ): ProviderChangeRequestDetail => ({
+    ...pullRequest,
+    author: withAvatar(pullRequest.author, new Map<string, string>(), input.host),
+    reviewers: [
+      ...pullRequest.reviewRequestLogins.map((login) => ({
+        login,
+        name: null,
+        avatarUrl: null,
+      })),
+      ...pullRequest.reviewRequestTeams,
+    ],
+    mergeCapabilities: pullRequest.viewerAccess.mergeCapabilities,
+    viewerPermissions: {
+      ...gitHubViewerPermissions({
+        ...pullRequest.viewerAccess,
+        canUpdateBranch: pullRequest.comparison?.viewerCanUpdate === true,
+      }),
+      maintainerEdits: pullRequest.canEditMaintainerEdits,
+    },
+    baseComparison:
+      pullRequest.comparison === null || pullRequest.comparison.behindBy === null
+        ? "unknown"
+        : pullRequest.comparison.behindBy > 0
+          ? "behind"
+          : "up-to-date",
+    ...(pullRequest.comparison?.behindBy == null
+      ? {}
+      : { behindBy: pullRequest.comparison.behindBy }),
+  });
+
+  /** What an activity read shows when the review threads could not be read. */
+  const emptyThreadComments = (): GitHubReviewThreadComments => ({
+    comments: [],
+    dismissalsByReviewId: new Map<string, string>(),
+    reactions: [],
+    reactionsById: new Map<string, ReadonlyArray<PullRequestReaction>>(),
+    editedAtById: new Map<string, string>(),
+    reviewThreads: [],
+    commentCount: 0,
+    truncated: true,
+    reviewThreadsTruncated: true,
+    reviewers: [],
+    avatarsByLogin: new Map<string, string>(),
+    botLogins: new Set<string>(),
+    commits: [],
+    viewer: { canUpdate: true, didAuthor: false },
+  });
+
+  const toChangeRequestActivity = (
+    input: { readonly host: string },
+    pullRequest: GitHubPullRequestApi.GitHubPullRequestAgentRead["activity"],
+    reviewThreads: GitHubReviewThreadComments,
+  ): ProviderChangeRequestActivity => {
+    const commitStats = new Map(
+      pullRequest.commits.map(({ oid, additions, deletions, changedFiles }) => [
+        oid,
+        {
+          ...(additions === undefined ? {} : { additions, deletions }),
+          ...(changedFiles === undefined ? {} : { changedFiles }),
+        },
+      ]),
+    );
+    return {
+      author: withAvatar(
+        pullRequest.author,
+        reviewThreads.avatarsByLogin,
+        input.host,
+        reviewThreads.botLogins,
+      ),
+      reviewers: reviewThreads.reviewers,
+      reactions: reviewThreads.reactions,
+      commits: (reviewThreads.commits.length > 0 ? reviewThreads.commits : pullRequest.commits).map(
+        (commit) => ({
+          ...commit,
+          ...commitStats.get(commit.oid),
+          authors: commit.authors?.map(
+            (author) =>
+              withAvatar(
+                author,
+                reviewThreads.avatarsByLogin,
+                input.host,
+                reviewThreads.botLogins,
+              ) ?? author,
+          ),
+        }),
+      ),
+      comments: [...pullRequest.comments, ...reviewThreads.comments]
+        .map((comment) => ({
+          ...comment,
+          // Dismissal reasons live on timeline events; HTML-only bot reviews need that fallback too.
+          body:
+            comment.kind === "review" &&
+            comment.reviewState?.toUpperCase() === "DISMISSED" &&
+            rendersEmpty(comment.body)
+              ? (reviewThreads.dismissalsByReviewId.get(comment.id) ?? comment.body)
+              : comment.body,
+          author: withAvatar(
+            comment.author,
+            reviewThreads.avatarsByLogin,
+            input.host,
+            reviewThreads.botLogins,
+          ),
+          reactions: comment.reactions ?? reviewThreads.reactionsById.get(comment.id) ?? [],
+          editedAt: reviewThreads.editedAtById.get(comment.id) ?? comment.editedAt ?? null,
+        }))
+        .toSorted((left, right) => left.createdAt.localeCompare(right.createdAt)),
+      commentCount: pullRequest.comments.length + reviewThreads.commentCount,
+      commentsTruncated: pullRequest.truncated || reviewThreads.truncated,
+      reviewThreadsTruncated: reviewThreads.reviewThreadsTruncated,
+      reviewThreads: reviewThreads.reviewThreads.map((thread) => ({
+        ...thread,
+        comments: thread.comments.map((comment) => ({
+          ...comment,
+          author: withAvatar(
+            comment.author,
+            reviewThreads.avatarsByLogin,
+            input.host,
+            reviewThreads.botLogins,
+          ),
+        })),
+      })),
+    };
+  };
+
+  /** Detail and activity from one combined read; a failed thread read keeps the rest. */
+  const getChangeRequestRead = Effect.fn("GitHubPullRequestProvider.getChangeRequestRead")(
+    function* (
+      input: ProviderRepositoryRef & {
+        readonly number: number;
+        readonly includeCommitStats?: boolean;
+      },
+    ) {
+      const read = yield* cli.getPullRequestAgentRead(input);
+      const detail = yield* withWorkflowRuns(input, read.detail);
+      let threads: GitHubReviewThreadComments;
+      if (Result.isSuccess(read.threads)) {
+        threads = read.threads.success;
+      } else {
+        const error = read.threads.failure;
+        if (
+          error._tag === "GitHubApiRateLimitError" ||
+          error._tag === "SourceControlRateLimitPausedError"
+        ) {
+          return yield* error;
+        }
+        threads = emptyThreadComments();
+      }
+      return {
+        changeRequest: toChangeRequestDetail(input, detail),
+        activity: toChangeRequestActivity(input, read.activity, threads),
+      };
+    },
+    Effect.mapError(fail("getChangeRequest")),
+  );
 
   const provider: PullRequestProviderApi = {
     kind: SourceControlProviderKind.make("github"),
@@ -529,37 +694,11 @@ export const make = Effect.gen(function* () {
 
     getChangeRequest: (input) =>
       readChecks(input).pipe(
-        Effect.map((pullRequest): ProviderChangeRequestDetail => ({
-          ...pullRequest,
-          author: withAvatar(pullRequest.author, new Map<string, string>(), input.host),
-          reviewers: [
-            ...pullRequest.reviewRequestLogins.map((login) => ({
-              login,
-              name: null,
-              avatarUrl: null,
-            })),
-            ...pullRequest.reviewRequestTeams,
-          ],
-          mergeCapabilities: pullRequest.viewerAccess.mergeCapabilities,
-          viewerPermissions: {
-            ...gitHubViewerPermissions({
-              ...pullRequest.viewerAccess,
-              canUpdateBranch: pullRequest.comparison?.viewerCanUpdate === true,
-            }),
-            maintainerEdits: pullRequest.canEditMaintainerEdits,
-          },
-          baseComparison:
-            pullRequest.comparison === null || pullRequest.comparison.behindBy === null
-              ? "unknown"
-              : pullRequest.comparison.behindBy > 0
-                ? "behind"
-                : "up-to-date",
-          ...(pullRequest.comparison?.behindBy == null
-            ? {}
-            : { behindBy: pullRequest.comparison.behindBy }),
-        })),
+        Effect.map((pullRequest) => toChangeRequestDetail(input, pullRequest)),
         Effect.mapError(fail("getChangeRequest")),
       ),
+
+    getChangeRequestRead,
 
     getChangeRequestActivity: (input) => {
       const threadRead = cli.listReviewThreadComments(input).pipe(
@@ -567,101 +706,16 @@ export const make = Effect.gen(function* () {
           (error) =>
             error._tag !== "GitHubApiRateLimitError" &&
             error._tag !== "SourceControlRateLimitPausedError",
-          () =>
-            Effect.succeed({
-              comments: [],
-              dismissalsByReviewId: new Map<string, string>(),
-              reactions: [],
-              reactionsById: new Map<string, ReadonlyArray<PullRequestReaction>>(),
-              editedAtById: new Map<string, string>(),
-              reviewThreads: [],
-              commentCount: 0,
-              truncated: true,
-              reviewThreadsTruncated: true,
-              reviewers: [],
-              avatarsByLogin: new Map<string, string>(),
-              botLogins: new Set<string>(),
-              commits: [],
-              viewer: { canUpdate: true, didAuthor: false },
-            }),
+          () => Effect.succeed(emptyThreadComments()),
         ),
       );
       return Effect.all([cli.getPullRequestActivity(input), threadRead], {
         concurrency: 2,
       }).pipe(
         Effect.mapError(fail("getChangeRequestActivity")),
-        Effect.map(([pullRequest, reviewThreads]): ProviderChangeRequestActivity => {
-          const commitStats = new Map(
-            pullRequest.commits.map(({ oid, additions, deletions, changedFiles }) => [
-              oid,
-              {
-                ...(additions === undefined ? {} : { additions, deletions }),
-                ...(changedFiles === undefined ? {} : { changedFiles }),
-              },
-            ]),
-          );
-          return {
-            author: withAvatar(
-              pullRequest.author,
-              reviewThreads.avatarsByLogin,
-              input.host,
-              reviewThreads.botLogins,
-            ),
-            reviewers: reviewThreads.reviewers,
-            reactions: reviewThreads.reactions,
-            commits: (reviewThreads.commits.length > 0
-              ? reviewThreads.commits
-              : pullRequest.commits
-            ).map((commit) => ({
-              ...commit,
-              ...commitStats.get(commit.oid),
-              authors: commit.authors?.map(
-                (author) =>
-                  withAvatar(
-                    author,
-                    reviewThreads.avatarsByLogin,
-                    input.host,
-                    reviewThreads.botLogins,
-                  ) ?? author,
-              ),
-            })),
-            comments: [...pullRequest.comments, ...reviewThreads.comments]
-              .map((comment) => ({
-                ...comment,
-                // Dismissal reasons live on timeline events; HTML-only bot reviews need that fallback too.
-                body:
-                  comment.kind === "review" &&
-                  comment.reviewState?.toUpperCase() === "DISMISSED" &&
-                  rendersEmpty(comment.body)
-                    ? (reviewThreads.dismissalsByReviewId.get(comment.id) ?? comment.body)
-                    : comment.body,
-                author: withAvatar(
-                  comment.author,
-                  reviewThreads.avatarsByLogin,
-                  input.host,
-                  reviewThreads.botLogins,
-                ),
-                reactions: comment.reactions ?? reviewThreads.reactionsById.get(comment.id) ?? [],
-                editedAt: reviewThreads.editedAtById.get(comment.id) ?? comment.editedAt ?? null,
-              }))
-              .toSorted((left, right) => left.createdAt.localeCompare(right.createdAt)),
-            commentCount: pullRequest.comments.length + reviewThreads.commentCount,
-            commentsTruncated: pullRequest.truncated || reviewThreads.truncated,
-            reviewThreadsTruncated: reviewThreads.reviewThreadsTruncated,
-            reviewThreads: reviewThreads.reviewThreads.map((thread) => ({
-              ...thread,
-              comments: thread.comments.map((comment) => ({
-                ...comment,
-                author: withAvatar(
-                  comment.author,
-                  reviewThreads.avatarsByLogin,
-                  input.host,
-                  reviewThreads.botLogins,
-                ),
-              })),
-            })),
-          };
-        }),
+        Effect.map(([pullRequest, reviewThreads]) =>
+          toChangeRequestActivity(input, pullRequest, reviewThreads),
+        ),
       );
     },
 

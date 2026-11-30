@@ -183,6 +183,7 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
       yield* Ref.update(commands, (recorded) => [...recorded, command]);
       return { sequence: 1, storedEvents: [] };
     });
+  const { detail: fakeDetail, activity: fakeActivity } = options.pullRequests ?? {};
   const layerDependencies = Layer.mergeAll(
     Layer.mock(PullRequestWatchService.PullRequestWatchService)({}),
     Layer.mock(ProjectService.ProjectService)({
@@ -214,6 +215,19 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
     }),
     Layer.mock(PullRequestService.PullRequestService)({
       addressedProject: () => Effect.succeed(project ?? undefined),
+      // A test that fakes the two reads fakes the agent read the service builds from them.
+      ...(fakeDetail === undefined || fakeActivity === undefined
+        ? {}
+        : {
+            agentRead: (ref: PullRequestRef) =>
+              Effect.all(
+                {
+                  detail: fakeDetail({ ...ref, allowStale: false }),
+                  activity: fakeActivity(ref, { includeCommitStats: false }),
+                },
+                { concurrency: "unbounded" },
+              ),
+          }),
       ...options.pullRequests,
     }),
     Layer.mock(GitManager.GitManager)(options.git ?? {}),
