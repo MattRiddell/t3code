@@ -242,6 +242,12 @@ export const ProviderSessionManagerV2Error = Schema.Union([
 ]);
 export type ProviderSessionManagerV2Error = typeof ProviderSessionManagerV2Error.Type;
 
+/** A turn start's hold on a session against an idle release. */
+export interface ProviderSessionTurnStartHold {
+  /** Ends the hold. A session left with no busy turn or hold gets a fresh idle timer. */
+  readonly release: Effect.Effect<void>;
+}
+
 export interface ProviderSessionManagerV2Shape {
   readonly shutdown: Effect.Effect<void>;
   readonly open: (input: {
@@ -263,6 +269,15 @@ export interface ProviderSessionManagerV2Shape {
     ProviderSessionManagerV2Error
   >;
   readonly isLive: (providerSessionId: ProviderSessionId) => Effect.Effect<boolean>;
+  /**
+   * Holds the live session open returned against an idle release until the hold is released or
+   * the thread's next turn is marked busy. None when the session is gone or was replaced.
+   */
+  readonly holdForTurnStart: (input: {
+    readonly providerSessionId: ProviderSessionId;
+    readonly providerThreadId: ProviderThreadId;
+    readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
+  }) => Effect.Effect<Option.Option<ProviderSessionTurnStartHold>, ProviderSessionActivityError>;
   readonly close: (
     providerSessionId: ProviderSessionId,
   ) => Effect.Effect<void, ProviderSessionManagerV2Error>;
@@ -343,10 +358,19 @@ interface LiveSessionEntry {
   readonly scope: Scope.Closeable;
   readonly idleGeneration: number;
   readonly busyTurns: ReadonlySet<string>;
+  /**
+   * Turn starts that opened this session and have not marked their turn busy yet. An idle release
+   * waits for them, so a long start never loses its session to the timer open armed.
+   */
+  readonly turnStartHolds: ReadonlySet<TurnStartHold>;
   readonly idleFiber: Fiber.Fiber<void, never> | null;
   readonly pinnedSinceMs: number | null;
   /** Keyed by native thread: a fresh session leaves the replaced one to unload on its own timer. */
   readonly idleThreadUnloads: ReadonlyMap<ProviderThreadId, IdleThreadUnload>;
+}
+
+interface TurnStartHold {
+  readonly providerThreadId: ProviderThreadId;
 }
 
 interface IdleThreadUnload {
@@ -1439,6 +1463,7 @@ export const layerWithOptions = (
                 if (
                   input.onlyIfIdleGeneration !== undefined &&
                   (existing.busyTurns.size > 0 ||
+                    existing.turnStartHolds.size > 0 ||
                     existing.idleGeneration !== input.onlyIfIdleGeneration)
                 ) {
                   return ["kept", current] as const;
@@ -1652,6 +1677,7 @@ export const layerWithOptions = (
           if (
             entry === undefined ||
             entry.busyTurns.size > 0 ||
+            entry.turnStartHolds.size > 0 ||
             entry.idleGeneration !== input.generation
           ) {
             return;
@@ -1681,6 +1707,7 @@ export const layerWithOptions = (
                 if (
                   latestEntry === undefined ||
                   latestEntry.busyTurns.size > 0 ||
+                  latestEntry.turnStartHolds.size > 0 ||
                   latestEntry.idleGeneration !== input.generation ||
                   latestEntry.runtime !== probedRuntime
                 ) {
@@ -1762,7 +1789,7 @@ export const layerWithOptions = (
         const key = sessionKey(providerSessionId);
         const current = yield* Ref.get(sessions);
         const entry = current.get(key);
-        if (entry === undefined || entry.busyTurns.size > 0) {
+        if (entry === undefined || entry.busyTurns.size > 0 || entry.turnStartHolds.size > 0) {
           return;
         }
 
@@ -1774,7 +1801,11 @@ export const layerWithOptions = (
         );
         yield* Ref.update(sessions, (latest) => {
           const latestEntry = latest.get(key);
-          if (latestEntry === undefined || latestEntry.busyTurns.size > 0) {
+          if (
+            latestEntry === undefined ||
+            latestEntry.busyTurns.size > 0 ||
+            latestEntry.turnStartHolds.size > 0
+          ) {
             return latest;
           }
           const updated = new Map(latest);
@@ -2015,7 +2046,8 @@ export const layerWithOptions = (
       // gain a busy turn that never ends. Succeeds with whether the turn was marked.
       const markBusy = (
         providerSessionId: ProviderSessionId,
-        turnKey: string,
+        providerThreadId: ProviderThreadId,
+        runOrdinal: number,
         runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime,
       ) =>
         withActivityError(
@@ -2030,7 +2062,13 @@ export const layerWithOptions = (
               const updated = new Map(current);
               updated.set(key, {
                 ...entry,
-                busyTurns: new Set(entry.busyTurns).add(turnKey),
+                // The busy turn keeps the session now, so the start's hold on it is spent.
+                turnStartHolds: new Set(
+                  [...entry.turnStartHolds].filter(
+                    (hold) => hold.providerThreadId !== providerThreadId,
+                  ),
+                ),
+                busyTurns: new Set(entry.busyTurns).add(busyTurnKey(providerThreadId, runOrdinal)),
                 idleFiber: null,
                 pinnedSinceMs: null,
               });
@@ -2040,6 +2078,63 @@ export const layerWithOptions = (
             yield* cancelIdleFiber(marked.idleFiber);
             return true;
           }),
+        );
+
+      // Holds the entry open returned against an idle release until the hold is released or the
+      // thread's turn is marked busy. None when the session is gone or was replaced, so the start
+      // opens a session instead of failing on a released one.
+      const holdForTurnStart = (input: {
+        readonly providerSessionId: ProviderSessionId;
+        readonly providerThreadId: ProviderThreadId;
+        readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
+      }) =>
+        withActivityError(
+          input.providerSessionId,
+          Effect.gen(function* () {
+            const key = sessionKey(input.providerSessionId);
+            const token: TurnStartHold = { providerThreadId: input.providerThreadId };
+            const idleFiber = yield* Ref.modify(sessions, (current) => {
+              const entry = current.get(key);
+              if (entry === undefined || entry.exposedRuntime !== input.runtime) {
+                return [undefined, current] as const;
+              }
+              const updated = new Map(current);
+              updated.set(key, {
+                ...entry,
+                turnStartHolds: new Set(entry.turnStartHolds).add(token),
+                idleFiber: null,
+              });
+              return [entry.idleFiber, updated] as const;
+            });
+            if (idleFiber === undefined) return Option.none<ProviderSessionTurnStartHold>();
+            yield* cancelIdleFiber(idleFiber);
+            return Option.some<ProviderSessionTurnStartHold>({
+              release: Effect.gen(function* () {
+                const released = yield* Ref.modify(sessions, (current) => {
+                  const entry = current.get(key);
+                  if (entry === undefined || !entry.turnStartHolds.has(token)) {
+                    return [false, current] as const;
+                  }
+                  const turnStartHolds = new Set(entry.turnStartHolds);
+                  turnStartHolds.delete(token);
+                  const updated = new Map(current);
+                  updated.set(key, { ...entry, turnStartHolds });
+                  return [true, updated] as const;
+                });
+                if (released) yield* scheduleIdleReleaseInternal(input.providerSessionId);
+              }).pipe(
+                Effect.uninterruptible,
+                Effect.catchCause((cause) =>
+                  Effect.logWarning(
+                    "orchestration-v2.driver-session.turn-start-hold-release-failed",
+                    { providerSessionId: input.providerSessionId, cause },
+                  ),
+                ),
+              ),
+            });
+            // Uninterruptible through the return: a token added without its handle back would
+            // never be released.
+          }).pipe(Effect.uninterruptible),
         );
 
       const markIdle = (
@@ -2561,7 +2656,8 @@ export const layerWithOptions = (
               Effect.acquireUseRelease(
                 markBusy(
                   providerSessionId,
-                  busyTurnKey(input.providerThread.id, input.runOrdinal),
+                  input.providerThread.id,
+                  input.runOrdinal,
                   runtime,
                 ).pipe(
                   Effect.catchCause((cause) =>
@@ -3383,6 +3479,7 @@ export const layerWithOptions = (
                 scope: sessionScope,
                 idleGeneration: 0,
                 busyTurns: new Set(),
+                turnStartHolds: new Set(),
                 idleFiber: null,
                 pinnedSinceMs: null,
                 idleThreadUnloads: new Map(),
@@ -3428,6 +3525,7 @@ export const layerWithOptions = (
           Ref.get(sessions).pipe(
             Effect.map((current) => current.has(sessionKey(providerSessionId))),
           ),
+        holdForTurnStart,
         get: Effect.fn("ProviderSessionManager.get")(
           function* (providerSessionId) {
             const entry = (yield* Ref.get(sessions)).get(sessionKey(providerSessionId));

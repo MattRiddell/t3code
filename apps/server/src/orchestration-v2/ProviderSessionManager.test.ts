@@ -2139,6 +2139,193 @@ it.effect.each([
     }),
 );
 
+it.effect("ProviderSessionManagerV2 keeps a session a turn start holds past its idle timeout", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread-turn-start-hold-outlasts-idle-timeout");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      yield* eventSink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      const runtime = yield* manager.open({
+        threadId,
+        providerSessionId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const providerThread = makeProviderThread({
+        idAllocator,
+        threadId,
+        providerSessionId,
+        now,
+        nativeThreadId: `native-${threadId}`,
+      });
+      // The timer open armed has a minute left when the start takes its hold.
+      yield* TestClock.adjust("1 minute");
+      const hold = yield* manager.holdForTurnStart({
+        providerSessionId,
+        providerThreadId: providerThread.id,
+        runtime,
+      });
+      assert.isTrue(Option.isSome(hold));
+      yield* TestClock.adjust("30 minutes");
+      assert.isTrue(yield* manager.isLive(providerSessionId));
+      assert.equal((yield* Ref.get(state)).closeCount, 0);
+      // A start that released its hold leaves the idle timer to run from there.
+      yield* Option.getOrThrow(hold).release;
+      yield* TestClock.adjust("1 minute");
+      assert.isTrue(yield* manager.isLive(providerSessionId));
+      yield* TestClock.adjust("1 minute");
+      assert.isFalse(yield* manager.isLive(providerSessionId));
+    }).pipe(Effect.provide(layerTest({ state })));
+  }),
+);
+
+it.effect("ProviderSessionManagerV2 holds no session that a start released or replaced", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread-turn-start-hold-on-released-session");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      yield* eventSink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      const open = () =>
+        manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+      const first = yield* open();
+      const providerThread = makeProviderThread({
+        idAllocator,
+        threadId,
+        providerSessionId,
+        now,
+        nativeThreadId: `native-${threadId}`,
+      });
+      const hold = (runtime: typeof first) =>
+        manager.holdForTurnStart({
+          providerSessionId,
+          providerThreadId: providerThread.id,
+          runtime,
+        });
+      yield* TestClock.adjust("2 minutes");
+      assert.isFalse(yield* manager.isLive(providerSessionId));
+      // A start that outlasted the idle release holds nothing, so it opens a session.
+      assert.isTrue(Option.isNone(yield* hold(first)));
+      const second = yield* open();
+      assert.isTrue(Option.isNone(yield* hold(first)));
+      const held = yield* hold(second);
+      assert.isTrue(Option.isSome(held));
+      yield* Option.getOrThrow(held).release;
+    }).pipe(Effect.provide(layerTest({ state })));
+  }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 spends a turn start's hold on the busy turn of its thread",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-turn-start-hold-spent-by-turn");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+          nativeThreadId: `native-${threadId}`,
+        });
+        const hold = yield* manager.holdForTurnStart({
+          providerSessionId,
+          providerThreadId: providerThread.id,
+          runtime,
+        });
+        assert.isTrue(Option.isSome(hold));
+        const subscriber = yield* runtime.subscribeEvents!;
+        const terminal = yield* subscriber.events.pipe(
+          Stream.filter((event) => event.type === "turn.terminal"),
+          Stream.runHead,
+          Effect.forkScoped,
+        );
+        const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+        yield* runtime.startTurn({
+          appThread: (yield* projectionStore.getThreadProjection(threadId)).thread,
+          threadId,
+          runId,
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+          rootNodeId: idAllocator.derive.rootNode({ runId }),
+          providerThread,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: yield* idAllocator.allocate.message({ threadId, ordinal: 1 }),
+            text: "turn",
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+        // The busy turn keeps the session, not the hold the turn made spent.
+        yield* TestClock.adjust("3 seconds");
+        assert.isTrue(yield* manager.isLive(providerSessionId));
+        const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId));
+        assert.isDefined(queue);
+        yield* Queue.offer(queue!, {
+          type: "turn.terminal",
+          driver: CODEX_DRIVER,
+          providerThreadId: providerThread.id,
+          providerTurnId: idAllocator.derive.providerTurn({
+            driver: CODEX_DRIVER,
+            nativeTurnId: "native-turn-turn-start-hold",
+          }),
+          runOrdinal: 1,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        });
+        yield* Fiber.join(terminal);
+        // The turn's end idles the session out although the start never released its hold.
+        yield* TestClock.adjust("2 seconds");
+        assert.isFalse(yield* manager.isLive(providerSessionId));
+        yield* Option.getOrThrow(hold).release;
+        assert.isFalse(yield* manager.isLive(providerSessionId));
+      }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1_000 })));
+    }),
+);
+
 const idleReleaseAroundRun = (start: "compactThread" | "resumeTurn") =>
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);

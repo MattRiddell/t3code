@@ -211,6 +211,7 @@ function layerSessions(
     ProviderSessionManager.ProviderSessionManagerV2.of({
       shutdown: Effect.void,
       open: () => Effect.die("unused open"),
+      holdForTurnStart: () => Effect.die("unused holdForTurnStart"),
       get: (providerSessionId) =>
         Effect.succeed(providerSessionId === liveSessionId ? Option.some(runtime) : Option.none()),
       isLive: (providerSessionId) => Effect.succeed(providerSessionId === liveSessionId),

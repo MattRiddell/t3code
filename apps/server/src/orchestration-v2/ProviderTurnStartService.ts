@@ -196,6 +196,15 @@ export const findBaselineSourceOrdinal = Effect.fn("findBaselineSourceOrdinal")(
 });
 
 const CUT_TURN_SETTLED = "cut-turn-settled";
+const SESSION_RELEASED = "session-released-during-start";
+
+/** What one start attempt shares with the attempt that starts again after it. */
+interface TurnStartAttempt {
+  /** Holds on the opened sessions; each is released when the provider turn has settled. */
+  readonly holds: Array<ProviderSessionManager.ProviderSessionTurnStartHold>;
+  /** Starts still allowed after the session was released under the start. */
+  releasedRestarts: number;
+}
 
 /**
  * The previous run's cancelled or interrupted turn when no adapter said whether it kept the
@@ -655,6 +664,7 @@ export const layer: Layer.Layer<
         readonly willRetry?: boolean;
       },
       captureStartingRun: (run: OrchestrationV2Run) => void,
+      turnStart: TurnStartAttempt,
     ) {
       const { runId, threadId } = input;
       const projection = yield* projectionStore.getTurnStartContext(input.threadId, runId);
@@ -1171,6 +1181,26 @@ export const layer: Layer.Layer<
         return;
       }
       const session = sessionResult.success;
+      // open armed the idle timer. The hold keeps a start that runs long on this session; a
+      // session released or replaced already makes the start open one more, once.
+      const hold = yield* providerSessions.holdForTurnStart({
+        providerSessionId,
+        providerThreadId: providerThread.id,
+        runtime: session,
+      });
+      if (Option.isNone(hold)) {
+        if (turnStart.releasedRestarts > 0) {
+          turnStart.releasedRestarts -= 1;
+          return SESSION_RELEASED;
+        }
+        yield* settleStartFailure({
+          signal: "provider-session-released-during-start",
+          title: "Provider session was released while the turn started",
+          error: new Error("The provider session was released twice while the turn started."),
+        });
+        return;
+      }
+      turnStart.holds.push(hold.value);
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const cutTurn = unsettledStoppedProviderTurn(
         { runs: projection.runs, providerTurns },
@@ -1562,7 +1592,7 @@ export const layer: Layer.Layer<
           const createdAt = yield* DateTime.now;
           const history = yield* projectionStore.getTurnStartHistory(input.threadId);
           const boundary = contextBoundaryOrdinal({ runs: projection.runs, turnItems: history });
-          // A renewed native context (fork #27890) already holds runs through throughRunOrdinal.
+          // A renewed native context (a forked thread) already holds runs through throughRunOrdinal.
           const freshThrough = providerThread.freshContext?.throughRunOrdinal ?? 0;
           const from = Math.max(1, boundary, freshThrough + 1);
           const fromStart = boundary === 0 && providerThread.freshContext === undefined;
@@ -2605,6 +2635,8 @@ export const layer: Layer.Layer<
         const captureStartingRun = (run: OrchestrationV2Run) => {
           startingRun = run;
         };
+        const turnStart: TurnStartAttempt = { holds: [], releasedRestarts: 1 };
+        const startOnce = () => start(input, captureStartingRun, turnStart);
         return yield* Effect.gen(function* () {
           // Storage cleanup removes worktrees under the same lease. Only startup
           // holds it; the provider turn runs after it is released.
@@ -2614,14 +2646,19 @@ export const layer: Layer.Layer<
             (yield* projects
               .getById(thread.projectId, { includeDeleted: true })
               .pipe(Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot)));
-          // Settling a turn a restart cut off changes what a start reads, so it starts once more.
-          const startSettled = start(input, captureStartingRun).pipe(
-            Effect.filterOrElse(
-              (started) => started !== CUT_TURN_SETTLED,
-              () => start(input, captureStartingRun),
-            ),
-            Effect.map((started) => (started === CUT_TURN_SETTLED ? undefined : started)),
-          );
+          // Settling a turn a restart cut off changes what a start reads, and a session released
+          // under the start leaves it nothing to run on. Each starts once more, in either order.
+          const startSettled = Effect.gen(function* () {
+            let cutRestarts = 1;
+            while (true) {
+              const started = yield* startOnce();
+              // releasedRestarts caps these: start returns SESSION_RELEASED only while one is left.
+              if (started === SESSION_RELEASED) continue;
+              if (started !== CUT_TURN_SETTLED) return started;
+              if (cutRestarts === 0) return undefined;
+              cutRestarts -= 1;
+            }
+          });
           const providerTurn = yield* cwd === undefined
             ? startSettled
             : withTurnStartReservation(
@@ -2650,6 +2687,10 @@ export const layer: Layer.Layer<
             );
           }
         }).pipe(
+          // A turn that ended, failed or was interrupted leaves no hold, so its session idles out.
+          Effect.ensuring(
+            Effect.forEach(turnStart.holds, (hold) => hold.release, { discard: true }),
+          ),
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
             (cause) =>
