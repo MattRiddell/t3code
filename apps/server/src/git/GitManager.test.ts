@@ -2292,9 +2292,9 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       });
       const branch = { cwd: repoDir, branch: "feature/background-reuse" };
 
-      // Background reads expire at the 570 s poll tick, and this layer's tests share one TestClock
+      // Background reads expire at the 580 s poll tick, and this layer's tests share one TestClock
       // that an earlier test may leave mid-tick: start on a tick boundary so 9 minutes stays inside it.
-      yield* TestClock.setTime(yield* nextBoundaryAfterNow(570_000));
+      yield* TestClock.setTime(yield* nextBoundaryAfterNow(580_000));
       yield* manager.branchPullRequest(branch);
       const hostReads = listed(providerCalls).length;
       expect(hostReads).toBeGreaterThan(0);
@@ -2350,7 +2350,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       const { manager, providerCalls } = yield* makeManager({ providerScenario });
       const early = { cwd: repoDir, branch: "feature/tick-early" };
       const late = { cwd: repoDir, branch: "feature/tick-late" };
-      const tickMs = 570_000;
+      const tickMs = 580_000;
       const tickStart = yield* nextBoundaryAfterNow(tickMs);
 
       yield* TestClock.setTime(tickStart);
@@ -2421,7 +2421,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       };
       const { manager, providerCalls } = yield* makeManager({ providerScenario });
       const first = { cwd: repoDir, branch: "feature/race-first" };
-      const tickMs = 570_000;
+      const tickMs = 580_000;
       const tickStart = yield* nextBoundaryAfterNow(tickMs);
       const boundaryMs = tickStart + tickMs;
       // The reader's clock is on the boundary while the refill's has not reached it yet: the order
@@ -2495,7 +2495,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         },
       });
       const idle = { cwd: repoDir, branch: "feature/idle" };
-      const tickMs = 570_000;
+      const tickMs = 580_000;
       const windowMs = tickMs * 6;
       const windowStart = yield* nextBoundaryAfterNow(windowMs);
 

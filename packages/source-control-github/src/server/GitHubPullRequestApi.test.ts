@@ -20,6 +20,7 @@ import * as GitHubQuota from "./GitHubQuota.ts";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 import * as GitHubPullRequestApi from "./GitHubPullRequestApi.ts";
+import * as GitHubPullRequestTick from "./GitHubPullRequestTick.ts";
 import * as GitHubPullRequestProvider from "./GitHubPullRequestProvider.ts";
 import { KnownWorkflowRuns, makeChecksRevalidator } from "./gitHubConditionalChecks.ts";
 import * as GitHubAppAccess from "./GitHubAppAccess.ts";
@@ -699,7 +700,8 @@ it.effect(
       );
       const cli = yield* GitHubPullRequestApi.make.pipe(
         Effect.provide(
-          GitHubAppAccess.layer.pipe(
+          GitHubPullRequestTick.layer.pipe(
+            Layer.provideMerge(GitHubAppAccess.layer),
             Layer.provideMerge(GitHubRest.layer),
             Layer.provideMerge(Layer.mergeAll(credentials, http, appSignedOut)),
             Layer.provideMerge(GitHubQuota.layer),
@@ -1586,7 +1588,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
           }),
         { concurrency: "unbounded" },
       ).pipe(Effect.forkChild);
-      yield* TestClock.adjust("10 millis");
+      yield* TestClock.adjust("50 millis");
       const [seven, eight] = yield* Fiber.join(reads);
 
       assert.deepStrictEqual(
@@ -1614,11 +1616,14 @@ layer("GitHubPullRequestApi.layer", (it) => {
       assert.strictEqual(eight?.headBranch, "feat/8");
       expect(mockedExecute).toHaveBeenCalledOnce();
       expect(queryAt(0)).toContain(
-        "_0_repository:repository(owner:$_0_owner name:$_0_name){pullRequest(number:$_0_number)",
+        "_0_repository:repository(owner:$_0_owner name:$_0_name){pullRequests(headRefName:$_0_head",
       );
+      expect(queryAt(0)).toContain("pullRequest(number:$_0_number)@include(if:$_0_withNumber)");
       expect(varsAt(0)).toMatchObject({
         _0_owner: "acme",
         _0_name: "web",
+        _0_withHead: false,
+        _0_withNumber: true,
         _0_number: 7,
         _0_stacks: true,
         _1_number: 8,
@@ -1628,10 +1633,11 @@ layer("GitHubPullRequestApi.layer", (it) => {
 
   const staggeredSummaries = Effect.fn("staggeredSummaries")(function* (
     scheduledPoll: boolean,
+    numbers: readonly [number, number],
     options: { readonly startMs: number; readonly gapMs: number; readonly settleMs: number } = {
       startMs: 670_000,
       gapMs: 1_000,
-      settleMs: 1_000,
+      settleMs: 4_000,
     },
   ) {
     yield* TestClock.setTime(options.startMs);
@@ -1653,9 +1659,9 @@ layer("GitHubPullRequestApi.layer", (it) => {
           Effect.result,
           Effect.forkChild,
         );
-    const first = yield* read(7);
+    const first = yield* read(numbers[0]);
     yield* TestClock.adjust(options.gapMs);
-    const second = yield* read(8);
+    const second = yield* read(numbers[1]);
     const beforeSettle = mockedExecute.mock.calls.length;
     yield* TestClock.adjust(options.settleMs);
     yield* Fiber.join(first);
@@ -1664,17 +1670,25 @@ layer("GitHubPullRequestApi.layer", (it) => {
   });
 
   it.effect("puts a poll's staggered summaries in one document", () =>
-    Effect.map(staggeredSummaries(true), ({ documents }) => assert.strictEqual(documents, 1)),
+    Effect.map(staggeredSummaries(true, [41, 42]), ({ documents }) =>
+      assert.strictEqual(documents, 1),
+    ),
   );
 
   it.effect("sends other summaries on their own short window", () =>
-    Effect.map(staggeredSummaries(false), ({ documents }) => assert.strictEqual(documents, 2)),
+    Effect.map(staggeredSummaries(false, [43, 44]), ({ documents }) =>
+      assert.strictEqual(documents, 2),
+    ),
   );
 
   it.effect("holds a boundary poll's summaries to the collect window's end, in one document", () =>
-    // 2 s and 6 s after the boundary: a 2 s window from the first read would send two documents.
+    // 2 s and 8 s after the boundary: a 5 s window from the first read would send two documents.
     Effect.map(
-      staggeredSummaries(true, { startMs: 1_140_000 + 2_000, gapMs: 4_000, settleMs: 19_000 }),
+      staggeredSummaries(true, [45, 46], {
+        startMs: 1_160_000 + 2_000,
+        gapMs: 6_000,
+        settleMs: 17_000,
+      }),
       ({ beforeSettle, documents }) => {
         assert.strictEqual(beforeSettle, 0);
         assert.strictEqual(documents, 1);
@@ -1694,9 +1708,9 @@ layer("GitHubPullRequestApi.layer", (it) => {
                   _0_repository: { pullRequest: null },
                   _1_repository: {
                     pullRequest: {
-                      number: 8,
+                      number: 28,
                       title: "Still here",
-                      url: "https://github.com/acme/web/pull/8",
+                      url: "https://github.com/acme/web/pull/28",
                       author: null,
                       baseRefName: "main",
                       headRefName: "feat/eight",
@@ -1721,7 +1735,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
                   {
                     type: "NOT_FOUND",
                     path: ["_0_repository", "pullRequest"],
-                    message: "Could not resolve to a PullRequest with the number of 7.",
+                    message: "Could not resolve to a PullRequest with the number of 27.",
                   },
                 ],
               }),
@@ -1731,7 +1745,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
         const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
 
         const reads = yield* Effect.forEach(
-          [7, 8],
+          [27, 28],
           (number) =>
             cli
               .getPullRequestSummary({
@@ -1743,7 +1757,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
               .pipe(Effect.result),
           { concurrency: "unbounded" },
         ).pipe(Effect.forkChild);
-        yield* TestClock.adjust("10 millis");
+        yield* TestClock.adjust("50 millis");
         const [seven, eight] = yield* Fiber.join(reads);
 
         expect(Result.isFailure(seven!) ? seven.failure._tag : null).toBe("GitHubApiNotFoundError");

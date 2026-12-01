@@ -6,7 +6,7 @@ import * as SourceControlRateLimit from "@t3tools/source-control-core/server/Sou
 
 /**
  * Every server-side pull request poll runs on this tick, so one tick's reads share one GraphQL
- * document per kind. 9.5 minutes leaves the tick's own reads inside the ten-minute badge limit.
+ * document. 580 s ticks keep the reads of one tracked head under ten minutes apart.
  */
 export const BACKGROUND_PULL_REQUEST_POLL_INTERVAL = SourceControlRateLimit.SCHEDULED_POLL_TICK;
 

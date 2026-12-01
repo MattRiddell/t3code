@@ -2142,7 +2142,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
     Effect.scoped(
       Effect.gen(function* () {
         // Start exactly on the shared clock's tick so all eight intermediate sweeps are in it.
-        yield* TestClock.setTime(Math.floor(Date.parse(NOW) / 570_000) * 570_000);
+        yield* TestClock.setTime(Math.floor(Date.parse(NOW) / 580_000) * 580_000);
         const reads = yield* Ref.make<ReadonlyArray<string>>([]);
         const idleThreads = Array.from({ length: 26 }, (_, index) =>
           makeThread(`idle-${index}`, {

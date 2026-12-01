@@ -18,6 +18,7 @@ import * as SourceControlRateLimit from "@t3tools/source-control-core/server/Sou
 import type * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 import * as GitHubRest from "./GitHubRest.ts";
+import * as GitHubPullRequestTick from "./GitHubPullRequestTick.ts";
 import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
 import * as GitHubCredentials from "./GitHubCredentials.ts";
 import * as GitHubQuota from "./GitHubQuota.ts";
@@ -241,13 +242,17 @@ function harness(input: {
       ),
     ),
   );
-  const layer = Layer.mergeAll(
-    host,
-    appSignedOut,
-    Layer.mock(GitHubRest.GitHubRest)(input.api ?? {}),
-    policy,
-    Layer.succeed(HttpClient.HttpClient, graphQlHttp(graphql, graphqlCalls)),
-    NodeServices.layer,
+  const layer = GitHubPullRequestTick.layer.pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(
+        host,
+        appSignedOut,
+        Layer.mock(GitHubRest.GitHubRest)(input.api ?? {}),
+        policy,
+        Layer.succeed(HttpClient.HttpClient, graphQlHttp(graphql, graphqlCalls)),
+        NodeServices.layer,
+      ),
+    ),
   );
   return { layer, git, graphqlCalls };
 }
@@ -556,7 +561,7 @@ describe("GitHubSourceControlProvider change request lookups by head", () => {
 });
 
 describe("GitHubSourceControlProvider scheduled poll batching", () => {
-  const TICK_MS = 570_000;
+  const TICK_MS = 580_000;
   // Reads `first`, waits `gapMs`, reads `second`, then lets both finish; returns the documents
   // sent before the last step and in total.
   const staggeredReads = (
@@ -1321,9 +1326,14 @@ it.live.each([
     const lookups = graphqlCalls.flatMap((call) =>
       call.lookups.map(({ owner, name }) => [call.host, owner, name]),
     );
+    // The head read by name answers from the open list's tick slice, so it sends nothing.
     assert.deepStrictEqual(
       lookups,
-      Array.from({ length: 5 }, () => ["code.example.test", "team", "project"]),
+      Array.from({ length: 4 }, () => ["code.example.test", "team", "project"]),
+    );
+    assert.deepStrictEqual(
+      graphqlCalls.map((call) => call.operationName),
+      ["PullRequestTick", "PullRequestTick", "PullRequestByNumber", "PullRequestByNumber"],
     );
     assert.deepStrictEqual(
       rest.map(({ host, path }) => [host, path]),

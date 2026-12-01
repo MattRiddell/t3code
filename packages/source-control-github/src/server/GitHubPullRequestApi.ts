@@ -30,7 +30,6 @@ import {
   type PullRequestActor,
   type PullRequestReferenceCandidate,
   type PullRequestComment,
-  type PullRequestCommit,
   type PullRequestFileViewed,
   type PullRequestInvolvement,
   type PullRequestListFilters,
@@ -53,6 +52,7 @@ import * as GitHubAppAccess from "./GitHubAppAccess.ts";
 import * as GitHubRest from "./GitHubRest.ts";
 import * as GitHubPullRequestEvents from "./gitHubPullRequestEvents.ts";
 import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
+import * as GitHubPullRequestTick from "./GitHubPullRequestTick.ts";
 import * as GitHubGraphQlClient from "./gitHubGraphQlClient.ts";
 import {
   PullRequestAgentRead,
@@ -538,8 +538,6 @@ export interface GitHubPullRequestStat {
 const STAT_ALIASES_PER_REQUEST = 25;
 // Cache checks stagger reads across scheduler ticks; allow time to batch.
 const SUMMARY_BATCH_WINDOW = "10 millis";
-/** A poll's reads pass through cache checks one by one; one window keeps them in one document. */
-const SCHEDULED_POLL_SUMMARY_BATCH_WINDOW = "2 seconds";
 
 export interface GitHubPullRequestSearchBatch {
   readonly items: ReadonlyArray<GitHubPullRequestSearchItem>;
@@ -1167,6 +1165,7 @@ export const make = Effect.gen(function* () {
   const sourceControlHost = yield* SourceControlHost.SourceControlHost;
   const fileSystem = yield* FileSystem.FileSystem;
   const revalidateChecks = yield* makeChecksRevalidator;
+  const tick = yield* GitHubPullRequestTick.GitHubPullRequestTick;
   const client = yield* GraphQLClient.make(PullRequestGraphQLGroup).pipe(
     Effect.provide(GitHubGraphQlClient.layer),
   );
@@ -1994,21 +1993,6 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-  // Batch by host/credential; isolate missing PRs.
-  const unwindowedSummaryResolver = GraphQLResolver.aliased(client.PullRequestSummary, {
-    batchKey: GitHubGraphQlClient.batchKey,
-  });
-  const summaryResolver = unwindowedSummaryResolver.pipe(
-    RequestResolver.setDelay(SUMMARY_BATCH_WINDOW),
-    RequestResolver.batchN(STAT_ALIASES_PER_REQUEST),
-  );
-  // The reactor's boundary poll and the settlement sweep's reads share the collect window.
-  const scheduledPollSummaryResolver = unwindowedSummaryResolver.pipe(
-    RequestResolver.setDelayEffect(
-      SourceControlRateLimit.scheduledPollBatchDelay(SCHEDULED_POLL_SUMMARY_BATCH_WINDOW),
-    ),
-    RequestResolver.batchN(STAT_ALIASES_PER_REQUEST),
-  );
   const getPullRequestSummary: GitHubPullRequestApi["Service"]["getPullRequestSummary"] = Effect.fn(
     "GitHubPullRequestApi.getPullRequestSummary",
   )(
@@ -2020,13 +2004,13 @@ export const make = Effect.gen(function* () {
           operation: "getPullRequestSummary",
         });
       }
-      const scheduledPoll = yield* SourceControlRateLimit.ScheduledPoll;
-      const result = yield* GraphQLResolver.request(
-        { ...lookup, stacks: input.host.toLowerCase() === "github.com" },
-        scheduledPoll ? scheduledPollSummaryResolver : summaryResolver,
-      );
-      const pullRequest = result.repository?.pullRequest;
-      if (pullRequest == null) {
+      // Every sweep and badge read shares the tick's one document.
+      const pullRequest = yield* tick.summary({
+        host: input.host,
+        ...lookup,
+        stacks: input.host.toLowerCase() === "github.com",
+      });
+      if (pullRequest === null) {
         return yield* new GitHubRequestPolicy.GitHubApiNotFoundError({
           host: input.host,
           operation: "getPullRequestSummary",
@@ -3587,4 +3571,7 @@ export const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(GitHubPullRequestApi, make);
+/** Exposes the tick too, so the provider's head lookups share its documents. */
+export const layer = Layer.effect(GitHubPullRequestApi, make).pipe(
+  Layer.provideMerge(GitHubPullRequestTick.layer),
+);

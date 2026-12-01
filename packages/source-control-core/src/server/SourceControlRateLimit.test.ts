@@ -1,5 +1,6 @@
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import { assert, it } from "@effect/vitest";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -101,7 +102,7 @@ it.effect("keeps a fresh provider reset from an older request", () =>
 );
 
 it("anchors scheduled-poll batches to the tick boundary's collect window", () => {
-  const tick = 570_000;
+  const tick = 580_000;
   const delay = SourceControlRateLimit.scheduledPollBatchDelayMs;
   // Inside the collect window: wait for its end.
   assert.strictEqual(delay(2 * tick, 5_000), 25_000);
@@ -113,6 +114,21 @@ it("anchors scheduled-poll batches to the tick boundary's collect window", () =>
   // A window that would cross the next boundary waits for that boundary's collect window.
   assert.strictEqual(delay(3 * tick - 2_000, 5_000), 27_000);
   assert.strictEqual(delay(3 * tick - 5_000, 5_000), 5_000);
-  // One tick plus the window stays inside ten minutes.
-  assert.isAtMost(tick + delay(3 * tick, 5_000), 600_000);
+  // Boundary documents go out one tick apart; a tick plus the response margin is ten minutes.
+  assert.strictEqual(3 * tick + delay(3 * tick, 5_000) - (2 * tick + delay(2 * tick, 5_000)), tick);
+  assert.strictEqual(Duration.toMillis(SourceControlRateLimit.SCHEDULED_POLL_TICK), tick);
+  assert.isAtMost(
+    tick + Duration.toMillis(SourceControlRateLimit.SCHEDULED_POLL_RESPONSE_MARGIN),
+    600_000,
+  );
+  assert.isAtMost(Math.ceil(86_400_000 / tick), 150);
+});
+
+it("numbers ticks and their collect windows from the wall clock", () => {
+  const tick = 580_000;
+  assert.strictEqual(SourceControlRateLimit.scheduledPollTickOf(2 * tick - 1), 1);
+  assert.strictEqual(SourceControlRateLimit.scheduledPollTickOf(2 * tick), 2);
+  assert.isTrue(SourceControlRateLimit.inScheduledPollCollectWindow(2 * tick + 24_999));
+  assert.isFalse(SourceControlRateLimit.inScheduledPollCollectWindow(2 * tick + 25_000));
+  assert.isFalse(SourceControlRateLimit.inScheduledPollCollectWindow(2 * tick - 1));
 });
