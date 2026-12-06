@@ -1745,7 +1745,7 @@ describe("PullRequestSyncReactor", () => {
 
         // 30 s before the next poll a state change refreshes #18, which caches its two-layer read
         // past that poll.
-        yield* TestClock.adjust("540 seconds");
+        yield* TestClock.adjust(Duration.millis(TICK_MS - 30_000));
         yield* reactor.drain;
         yield* Queue.clear(fixture.snapshotReads);
         yield* requestAndApply(fixture, reactor, 18);
@@ -1854,8 +1854,8 @@ describe("PullRequestSyncReactor", () => {
   it.effect("polls on the next tick boundary, not a whole tick after start", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        // NOW is thirty seconds before a boundary, so every server polls in the same window.
-        yield* TestClock.setTime(Date.parse(NOW));
+        // Thirty seconds before a boundary, so every server polls in the same window.
+        yield* TestClock.setTime(TICK_START_MS - 30_000);
         const fixture = yield* makeHarness({
           snapshot: makeSnapshot([
             makeThread("busy", { pullRequests: [makeLink(1, { state: "open" })] }),
@@ -2285,8 +2285,8 @@ describe("PullRequestSyncReactor", () => {
           yield* reactor.drain;
           assert.strictEqual((yield* Ref.get(fixture.summaryCalls)).length, backedOffReads + 1);
 
-          // The refresh failed at minute 9.5 with the backoff doubled to 8 minutes: the retry
-          // sweep at 14.25 waits, and the poll at 19 reads.
+          // The refresh failed with the backoff doubled to 8 minutes: the retry sweep half a tick
+          // later waits, and the poll a tick later reads.
           yield* sweepFor(fixture, reactor, 1);
           assert.strictEqual((yield* Ref.get(fixture.summaryCalls)).length, backedOffReads + 1);
           yield* sweepAgain(fixture, reactor);

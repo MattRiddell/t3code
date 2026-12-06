@@ -33,20 +33,36 @@ export const ScheduledPoll = Context.Reference<boolean>(
 );
 
 /**
- * The tick every server-side pull request poll runs on. Ticks start on wall-clock multiples of
- * this interval, so every reader agrees on where a boundary falls.
+ * Server-side polls tick on wall-clock multiples of this, one document a tick at the collect
+ * window's end. A change shows one tick plus the response time later: 580 s leaves 20 s for the
+ * response inside ten minutes, and a day holds at most 149 tick documents.
  */
-export const SCHEDULED_POLL_TICK = Duration.seconds(570);
+export const SCHEDULED_POLL_TICK = Duration.seconds(580);
+
+/** The response time a tick document may take while a change still shows within ten minutes. */
+export const SCHEDULED_POLL_RESPONSE_MARGIN = Duration.seconds(20);
 
 /**
  * After a tick boundary, scheduled-poll reads are held this long, so the boundary's refill, thread
  * polls and settlement sweep share one document per kind even when their git reads take seconds.
- * One tick plus this window stays inside the ten-minute badge limit.
+ * Every tick's documents send at the window's end, one tick apart.
  */
 const SCHEDULED_POLL_BOUNDARY_COLLECT = Duration.seconds(25);
 
 const SCHEDULED_POLL_TICK_MS = Duration.toMillis(SCHEDULED_POLL_TICK);
 const SCHEDULED_POLL_BOUNDARY_COLLECT_MS = Duration.toMillis(SCHEDULED_POLL_BOUNDARY_COLLECT);
+
+/** The index of the tick `nowMs` falls in; every reader agrees on it. */
+export function scheduledPollTickOf(nowMs: number): number {
+  return Math.floor(nowMs / SCHEDULED_POLL_TICK_MS);
+}
+
+/** Whether `nowMs` is inside its tick's boundary collect window, before the tick's reads send. */
+export function inScheduledPollCollectWindow(nowMs: number): boolean {
+  return (
+    nowMs - scheduledPollTickOf(nowMs) * SCHEDULED_POLL_TICK_MS < SCHEDULED_POLL_BOUNDARY_COLLECT_MS
+  );
+}
 
 /**
  * How long a scheduled-poll batch that opens at `nowMs` waits before it sends. Inside a tick's

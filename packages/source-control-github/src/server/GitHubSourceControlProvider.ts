@@ -9,15 +9,8 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
-import {
-  GraphQL,
-  GraphQLClient,
-  GraphQLClientError,
-  GraphQLGroup,
-  GraphQLResolver,
-} from "effect/graphql";
+import { GraphQL, GraphQLClient, GraphQLClientError, GraphQLGroup } from "effect/graphql";
 import * as Option from "effect/Option";
-import * as RequestResolver from "effect/RequestResolver";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import {
@@ -36,6 +29,7 @@ import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
 import { GH_PROCESS_CONCURRENCY } from "./GitHubCredentials.ts";
 import * as GitHubAppSignIn from "./GitHubAppSignIn.ts";
 import * as GitHubRest from "./GitHubRest.ts";
+import * as GitHubPullRequestTick from "./GitHubPullRequestTick.ts";
 import * as GitHubRequestPolicy from "./GitHubRequestPolicy.ts";
 import * as GitHubChangeRequestTemplate from "./gitHubChangeRequestTemplate.ts";
 import * as GitHubGraphQlClient from "./gitHubGraphQlClient.ts";
@@ -533,17 +527,6 @@ const GRAPHQL_STATES: Record<
 };
 const REPOSITORY_ID_TTL = Duration.minutes(10);
 const REPOSITORY_ID_FAILURE_TTL = Duration.seconds(30);
-
-/** 50 lookups keeps responses near 0.5s at the same one-point cost as 100. */
-const HEAD_LOOKUPS_PER_DOCUMENT = 50;
-/** Git reads stagger background lookups by ~300ms; gather batches before spending quota. */
-const HEAD_LOOKUP_BATCH_WINDOW = "50 millis";
-const BACKGROUND_HEAD_LOOKUP_BATCH_WINDOW = "500 millis";
-/** A poll's git reads take seconds across a sweep; one window keeps the sweep in one document. */
-const SCHEDULED_POLL_HEAD_LOOKUP_BATCH_WINDOW = "5 seconds";
-/** For heads matching 100 PRs each, 50 lookups approached GitHub's ~10s limit; 25 took ~7s. */
-const BACKGROUND_HEAD_LOOKUPS_PER_DOCUMENT = 25;
-const HEAD_LOOKUP_MAX_RESPONSE_BYTES = 16_000_000;
 const OWNER_HEAD_SCAN_LIMIT = 100;
 
 function trimmed(value: string): string | null {
@@ -594,6 +577,7 @@ export const make = Effect.gen(function* () {
   const environment = yield* HostProcess.Environment;
   const git = sourceControlHost.git;
   const fileSystem = yield* FileSystem.FileSystem;
+  const tick = yield* GitHubPullRequestTick.GitHubPullRequestTick;
 
   const gitRead = (cwd: string, args: ReadonlyArray<string>) =>
     process.run({
@@ -673,25 +657,6 @@ export const make = Effect.gen(function* () {
   const rest = (input: GitHubRest.GitHubRestInput, notFoundDetail?: string) =>
     api.rest(input).pipe(Effect.mapError((error) => fromGitHubApiError(error, notFoundDetail)));
 
-  // Batch by host/credential; isolate missing repositories and interactive/background reserves.
-  const headResolver = GraphQLResolver.aliased(client.PullRequestsByHead, {
-    batchKey: GitHubGraphQlClient.batchKey,
-  }).pipe(RequestResolver.batchN(HEAD_LOOKUPS_PER_DOCUMENT));
-  const interactiveHeadResolver = headResolver.pipe(
-    RequestResolver.setDelay(HEAD_LOOKUP_BATCH_WINDOW),
-  );
-  const backgroundHeadResolver = headResolver.pipe(
-    RequestResolver.batchN(BACKGROUND_HEAD_LOOKUPS_PER_DOCUMENT),
-    RequestResolver.setDelay(BACKGROUND_HEAD_LOOKUP_BATCH_WINDOW),
-  );
-  const scheduledPollHeadResolver = headResolver.pipe(
-    RequestResolver.batchN(BACKGROUND_HEAD_LOOKUPS_PER_DOCUMENT),
-    // A boundary's refill, thread polls and settlement sweep all land in its collect window.
-    RequestResolver.setDelayEffect(
-      SourceControlRateLimit.scheduledPollBatchDelay(SCHEDULED_POLL_HEAD_LOOKUP_BATCH_WINDOW),
-    ),
-  );
-
   const listByHead = Effect.fn("GitHubSourceControlProvider.listByHead")(function* (input: {
     readonly cwd: string;
     readonly headSelector: string;
@@ -739,33 +704,22 @@ export const make = Effect.gen(function* () {
         .filter((row) => input.state === "all" || row.state === input.state)
         .slice(0, limit);
     }
-    const scheduledPoll = yield* SourceControlRateLimit.ScheduledPoll;
-    const result = yield* graphqlRead(
-      {
-        host: locator.host,
-        operation: "listPullRequestsByHead",
-        allowReserve: input.allowReserve,
-        // 50 default-branch lookups can each match 100 fork PRs and exceed the usual cap.
-        maxResponseBytes: HEAD_LOOKUP_MAX_RESPONSE_BYTES,
-      },
+    // Every tracked head shares the tick's one document; a fresh answer sends nothing.
+    const nodes = yield* graphqlRead(
+      { host: locator.host, operation: "listPullRequestsByHead", allowReserve: input.allowReserve },
       "GitHub returned an invalid change request list.",
-      GraphQLResolver.request(
-        {
-          owner: locator.owner,
-          name: locator.name,
-          head: headRefName,
-          states: GRAPHQL_STATES[input.state],
-          first: limit,
-        },
-        input.allowReserve
-          ? interactiveHeadResolver
-          : scheduledPoll
-            ? scheduledPollHeadResolver
-            : backgroundHeadResolver,
-      ),
+      tick.head({
+        host: locator.host,
+        owner: locator.owner,
+        name: locator.name,
+        head: headRefName,
+        states: GRAPHQL_STATES[input.state],
+        first: limit,
+        allowReserve: input.allowReserve,
+      }),
     );
-    if (result.repository === null) return yield* notFound("The repository could not be read.");
-    return (result.repository.pullRequests.nodes ?? []).flatMap((entry) => {
+    if (nodes === null) return yield* notFound("The repository could not be read.");
+    return nodes.flatMap((entry) => {
       const node = Option.getOrNull(decodePullRequestNode(entry));
       const record = node === null ? null : toPullRequestRecord(node);
       return record === null ? [] : [record];
@@ -1229,6 +1183,11 @@ export const make = Effect.gen(function* () {
             maintainer_can_modify: true,
             ...(input.draft === true ? { draft: true } : {}),
           },
+        });
+        // The new PR shows on the next lookup instead of after the tick's cached "none".
+        yield* tick.forgetHead({
+          host: locator.host,
+          head: input.headSelector.trim().replace(/^[^:/\s]+:/u, ""),
         });
       },
       (effect, input) =>

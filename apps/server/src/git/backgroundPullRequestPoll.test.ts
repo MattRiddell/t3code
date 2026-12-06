@@ -11,7 +11,7 @@ import {
   untilNextBackgroundTick,
 } from "./backgroundPullRequestPoll.ts";
 
-const TICK_MS = 570_000;
+const TICK_MS = 580_000;
 const WINDOW_MS = TICK_MS * IDLE_BACKGROUND_READ_TICKS;
 const WINDOW_START = WINDOW_MS * 500_000;
 const HOUR_MS = 60 * 60_000;

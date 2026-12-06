@@ -1008,7 +1008,9 @@ describe("ThreadPullRequestServiceV2 reads", () => {
         // is reread after half an hour, on the first poll past it, not on every poll.
         yield* Queue.take(sweeps);
         yield* service.drain;
-        yield* TestClock.adjust("569 seconds");
+        yield* TestClock.adjust(
+          Duration.subtract(BACKGROUND_PULL_REQUEST_POLL_INTERVAL, Duration.seconds(1)),
+        );
         expect(yield* Queue.size(sweeps)).toBe(0);
         yield* TestClock.adjust("1 second");
         yield* Queue.take(sweeps);

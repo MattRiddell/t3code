@@ -1,0 +1,79 @@
+# One tracked read per slice. `GitHubPullRequestTick` repeats this under an alias for every head
+# and pull request number a tick tracks, so each 10-minute tick is one document for all of them.
+# A slice is either a head lookup (`withHead`) or a summary (`withNumber`); the summary fields
+# match `PullRequestSummary` in pullRequestBatches.graphql. `stacks` is false off github.com.
+
+query PullRequestTick(
+  $owner: String!
+  $name: String!
+  $withHead: Boolean!
+  $head: String!
+  $states: [PullRequestState!]
+  $first: Int!
+  $withNumber: Boolean!
+  $number: Int!
+  $stacks: Boolean!
+) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(
+      headRefName: $head
+      states: $states
+      first: $first
+      orderBy: { field: CREATED_AT, direction: DESC }
+    ) @include(if: $withHead) {
+      nodes {
+        ...PullRequestNode
+      }
+    }
+    pullRequest(number: $number) @include(if: $withNumber) {
+      number
+      title
+      url
+      state
+      isDraft
+      mergeable
+      reviewDecision
+      additions
+      deletions
+      changedFiles
+      updatedAt
+      mergedAt
+      closedAt
+      headRefName
+      baseRefName
+      author {
+        login
+        avatarUrl
+        ... on User {
+          name
+        }
+      }
+      latestReviews(first: 20) {
+        nodes {
+          state
+          isMinimized
+          author {
+            login
+          }
+        }
+      }
+      commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup {
+              state
+            }
+          }
+        }
+      }
+      stack @include(if: $stacks) {
+        number
+        size
+        baseRefName
+      }
+      stackEntry @include(if: $stacks) {
+        position
+      }
+    }
+  }
+}
