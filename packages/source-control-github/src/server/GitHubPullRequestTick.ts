@@ -1,6 +1,7 @@
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -26,7 +27,8 @@ import {
 /**
  * One document a tick: a slice read this tick answers every later caller, and each tick's document
  * also carries the slices wanted in the last few ticks. A read outside a scheduled poll takes last
- * tick's answer in the collect window; otherwise its miss goes out on a short window of its own.
+ * tick's answer, no older than a poll's lag, once its group's poll has started this tick; otherwise
+ * its miss goes out on a short window of its own.
  */
 
 /** The PR summary fields `getPullRequestSummary` reads. */
@@ -69,6 +71,13 @@ const EVICT_TICKS = 6;
 const MAX_RESPONSE_BYTES = 16_000_000;
 /** The chunk fires when its last slice joins; this only bounds a chunk that never fills. */
 const CHUNK_SAFETY_DELAY = "1 minute";
+/** Oldest answer a read outside a poll may reuse: the lag a scheduled poll already has. */
+const REUSE_MAX_AGE_MS = Duration.toMillis(
+  Duration.sum(
+    SourceControlRateLimit.SCHEDULED_POLL_TICK,
+    SourceControlRateLimit.SCHEDULED_POLL_RESPONSE_MARGIN,
+  ),
+);
 
 interface Pending {
   readonly key: string;
@@ -86,7 +95,14 @@ interface Entry {
   readonly kind: "head" | "summary";
   readonly variables: Variables;
   wantedTick: number;
-  fetched: { readonly tick: number; readonly exit: Exit.Exit<SliceValue, TickError> } | undefined;
+  fetched:
+    | {
+        readonly tick: number;
+        /** Clock time the answer arrived, so reuse is bounded by age, not by tick number. */
+        readonly at: number;
+        readonly exit: Exit.Exit<SliceValue, TickError>;
+      }
+    | undefined;
   inFlight: Deferred.Deferred<SliceValue, TickError> | undefined;
   pending: Pending | undefined;
   /** Bumped by `forgetHead`, so a document already in flight does not store a stale answer. */
@@ -181,6 +197,8 @@ const make = Effect.gen(function* () {
 
   const entries = new Map<string, Entry>();
   const pendings = new Map<string, Pending>();
+  /** The last tick each group had a scheduled poll: reuse past the collect window needs this one. */
+  const polledTicks = new Map<string, number>();
 
   const evict = (tick: number) => {
     for (const [key, entry] of entries) {
@@ -209,12 +227,13 @@ const make = Effect.gen(function* () {
         maxResponseBytes: MAX_RESPONSE_BYTES,
       }),
       Effect.flatMap((exits) =>
-        Effect.sync(() => {
+        Effect.map(Clock.currentTimeMillis, (at) => {
           // When every slice failed, the document did; only a slice's own failure is an answer.
           const answered = exits.some(Exit.isSuccess);
           chunk.forEach((entry, index) => {
             const exit = exits[index]!;
-            if (answered && entry.generation === generations[index]) entry.fetched = { tick, exit };
+            if (answered && entry.generation === generations[index])
+              entry.fetched = { tick, at, exit };
             const deferred = entry.inFlight;
             entry.inFlight = undefined;
             if (deferred !== undefined) Deferred.doneUnsafe(deferred, exit);
@@ -304,6 +323,7 @@ const make = Effect.gen(function* () {
       host,
       context as Context.Context<GitHubGraphQlClient.GitHubGraphQlTarget>,
     );
+    if (scheduledPoll) polledTicks.set(group, tick);
     const key = entryKeyOf(group, kind, variables);
     let entry = entries.get(key);
     if (entry === undefined) {
@@ -324,13 +344,17 @@ const make = Effect.gen(function* () {
     entry.wantedTick = tick;
     const fetched = entry.fetched;
     if (fetched?.tick === tick) return yield* fetched.exit;
-    // A read outside a scheduled poll takes last tick's answer at a boundary instead of beating
-    // the tick document.
+    // A read outside a scheduled poll reuses last tick's answer, no older than a poll's own lag,
+    // once its group's poll has started this tick, so that tick still refreshes it. A group with
+    // no poll yet this tick is refreshed by the read's own short-window document, at a boundary
+    // too, and that answer serves every later caller in the tick.
+    const polledNow = polledTicks.get(group) === tick;
     if (
       urgent &&
       fetched?.tick === tick - 1 &&
       Exit.isSuccess(fetched.exit) &&
-      SourceControlRateLimit.inScheduledPollCollectWindow(now)
+      polledNow &&
+      now - fetched.at <= REUSE_MAX_AGE_MS
     ) {
       return fetched.exit.value;
     }

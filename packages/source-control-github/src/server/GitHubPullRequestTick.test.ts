@@ -344,14 +344,145 @@ describe("GitHubPullRequestTick documents", () => {
       const first = yield* poll(tick.summary(summaryOf(7))).pipe(Effect.forkChild);
       yield* TestClock.adjust(COLLECT_MS);
       yield* Fiber.join(first);
+      // This tick's poll for the group has started and is collecting.
+      yield* TestClock.setTime(2 * TICK_MS);
+      const second = yield* poll(tick.summary(summaryOf(7))).pipe(Effect.forkChild);
       yield* TestClock.setTime(2 * TICK_MS + 5_000);
       const seven = yield* tick.summary(summaryOf(7));
       assert.strictEqual(seven?.number, 7);
       assert.strictEqual(sent.length, 1);
+      yield* TestClock.adjust(COLLECT_MS);
+      yield* Fiber.join(second);
+      assert.strictEqual(sent.length, 2);
     }).pipe(Effect.provide(layer));
   });
 
-  it.effect("says NO to last tick's answer for a read outside the collect window", () => {
+  it.effect("says NO to a boundary read reusing last tick when the group has not polled", () => {
+    const changeAtMs = TICK_MS + COLLECT_MS + 1_000;
+    const { layer, sent } = harness({
+      respond: (lookup, atMs) => ({
+        pullRequest: summaryNode(Number(lookup.number), atMs >= changeAtMs ? "SUCCESS" : "PENDING"),
+      }),
+    });
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(TICK_MS);
+      const tick = yield* GitHubPullRequestTick.GitHubPullRequestTick;
+      const first = yield* poll(tick.summary(summaryOf(7))).pipe(Effect.forkChild);
+      yield* TestClock.adjust(COLLECT_MS);
+      yield* Fiber.join(first);
+      // The group's last poll; checks change just after it. One read 10 s into each later tick,
+      // inside the collect window, refreshes the group and shows the change at the first.
+      const states: Array<string | undefined> = [];
+      for (const atMs of [2 * TICK_MS + 10_000, 3 * TICK_MS + 10_000]) {
+        yield* TestClock.setTime(atMs);
+        const read = yield* tick.summary(summaryOf(7)).pipe(Effect.forkChild);
+        yield* TestClock.adjust(COLLECT_MS);
+        const seven = yield* Fiber.join(read);
+        states.push(seven?.commits.nodes?.[0]?.commit.statusCheckRollup?.state);
+      }
+      assert.deepStrictEqual(states, ["SUCCESS", "SUCCESS"]);
+      assert.strictEqual(sent.length, 3);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("says NO to a boundary read reusing an answer older than a poll's lag", () => {
+    const changeAtMs = TICK_MS + 2_000;
+    const { layer, sent } = harness({
+      respond: (lookup, atMs) => ({
+        pullRequest: summaryNode(Number(lookup.number), atMs >= changeAtMs ? "SUCCESS" : "PENDING"),
+      }),
+    });
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(TICK_MS);
+      const tick = yield* GitHubPullRequestTick.GitHubPullRequestTick;
+      // The group's poll has started, so a read 1 s into the tick sends its own document.
+      const first = yield* poll(tick.summary(summaryOf(8))).pipe(Effect.forkChild);
+      yield* TestClock.adjust("1 second");
+      const early = yield* tick.summary(summaryOf(7)).pipe(Effect.forkChild);
+      yield* TestClock.adjust("50 millis");
+      const pending = yield* Fiber.join(early);
+      assert.strictEqual(pending?.commits.nodes?.[0]?.commit.statusCheckRollup?.state, "PENDING");
+      yield* TestClock.adjust(COLLECT_MS);
+      yield* Fiber.join(first);
+      // 24 s into the next tick, after its poll started: last tick's answer is over 600 s old.
+      yield* TestClock.setTime(2 * TICK_MS);
+      const second = yield* poll(tick.summary(summaryOf(8))).pipe(Effect.forkChild);
+      yield* TestClock.setTime(2 * TICK_MS + 24_000);
+      const read = yield* tick.summary(summaryOf(7)).pipe(Effect.forkChild);
+      yield* TestClock.adjust("50 millis");
+      const seven = yield* Fiber.join(read);
+      assert.strictEqual(seven?.commits.nodes?.[0]?.commit.statusCheckRollup?.state, "SUCCESS");
+      yield* TestClock.adjust(COLLECT_MS);
+      yield* Fiber.join(second);
+      assert.strictEqual(sent.length, 4);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("urgent read mid-tick reuses last tick, no document", () => {
+    const { layer, sent } = harness({ respond: answerFor });
+    return Effect.gen(function* () {
+      // Last tick's tick document lands late in that tick, as a rider's answer would.
+      yield* TestClock.setTime(2 * TICK_MS - 10_000);
+      const tick = yield* GitHubPullRequestTick.GitHubPullRequestTick;
+      const first = yield* Effect.all(
+        [poll(tick.head(headOf("feat/a"))), poll(tick.summary(summaryOf(7)))],
+        { concurrency: "unbounded" },
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust("5 seconds");
+      yield* Fiber.join(first);
+      // Past the collect window, this tick's poll for the group has started and is still collecting.
+      yield* TestClock.setTime(2 * TICK_MS + COLLECT_MS + 5_000);
+      const second = yield* poll(tick.summary(summaryOf(8))).pipe(Effect.forkChild);
+      yield* TestClock.adjust("1 second");
+      const [a, seven] = yield* Effect.all(
+        [tick.head(headOf("feat/a")), tick.summary(summaryOf(7))],
+        { concurrency: "unbounded" },
+      );
+      assert.strictEqual((a?.[0] as { headRefName: string } | undefined)?.headRefName, "feat/a");
+      assert.strictEqual(seven?.number, 7);
+      assert.strictEqual(sent.length, 1);
+      // The poll's own document carries both as riders.
+      yield* TestClock.adjust("5 seconds");
+      yield* Fiber.join(second);
+      assert.strictEqual(sent.length, 2);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect(
+    "says NO to reusing last tick's poll answer when the group has not polled this tick",
+    () => {
+      const changeAtMs = TICK_MS + COLLECT_MS + 1_000;
+      const { layer, sent } = harness({
+        respond: (lookup, atMs) => ({
+          pullRequest: summaryNode(
+            Number(lookup.number),
+            atMs >= changeAtMs ? "SUCCESS" : "PENDING",
+          ),
+        }),
+      });
+      return Effect.gen(function* () {
+        yield* TestClock.setTime(TICK_MS);
+        const tick = yield* GitHubPullRequestTick.GitHubPullRequestTick;
+        const first = yield* poll(tick.summary(summaryOf(7))).pipe(Effect.forkChild);
+        yield* TestClock.adjust(COLLECT_MS);
+        yield* Fiber.join(first);
+        // The group's last poll; checks change just after it. One read 30 s into each later tick
+        // must show the change at the first of them.
+        const states: Array<string | undefined> = [];
+        for (const atMs of [2 * TICK_MS + 30_000, 3 * TICK_MS + 30_000]) {
+          yield* TestClock.setTime(atMs);
+          const read = yield* tick.summary(summaryOf(7)).pipe(Effect.forkChild);
+          yield* TestClock.adjust("50 millis");
+          const seven = yield* Fiber.join(read);
+          states.push(seven?.commits.nodes?.[0]?.commit.statusCheckRollup?.state);
+        }
+        assert.deepStrictEqual(states, ["SUCCESS", "SUCCESS"]);
+        assert.strictEqual(sent.length, 3);
+      }).pipe(Effect.provide(layer));
+    },
+  );
+
+  it.effect("says NO to an answer two ticks old for a read outside a poll", () => {
     const { layer, sent } = harness({ respond: answerFor });
     return Effect.gen(function* () {
       yield* TestClock.setTime(TICK_MS);
@@ -359,8 +490,76 @@ describe("GitHubPullRequestTick documents", () => {
       const first = yield* poll(tick.summary(summaryOf(7))).pipe(Effect.forkChild);
       yield* TestClock.adjust(COLLECT_MS);
       yield* Fiber.join(first);
-      yield* TestClock.setTime(2 * TICK_MS + COLLECT_MS + 5_000);
+      yield* TestClock.setTime(3 * TICK_MS + COLLECT_MS + 5_000);
       const read = yield* tick.summary(summaryOf(7)).pipe(Effect.forkChild);
+      yield* TestClock.adjust("50 millis");
+      yield* Fiber.join(read);
+      assert.strictEqual(sent.length, 2);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("says NO to reusing last tick's answer older than a poll's lag", () => {
+    const changeAtMs = 2 * TICK_MS;
+    const { layer, sent } = harness({
+      respond: (lookup, atMs) => ({
+        pullRequest: summaryNode(Number(lookup.number), atMs >= changeAtMs ? "SUCCESS" : "PENDING"),
+      }),
+    });
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(TICK_MS);
+      const tick = yield* GitHubPullRequestTick.GitHubPullRequestTick;
+      const first = yield* poll(tick.summary(summaryOf(7))).pipe(Effect.forkChild);
+      yield* TestClock.adjust(COLLECT_MS);
+      yield* Fiber.join(first);
+      // Still last tick's answer by tick number, but over 600 s old: no poll ran this tick.
+      yield* TestClock.setTime(3 * TICK_MS - 1);
+      const read = yield* tick.summary(summaryOf(7)).pipe(Effect.forkChild);
+      yield* TestClock.adjust("50 millis");
+      const seven = yield* Fiber.join(read);
+      assert.strictEqual(sent.length, 2);
+      assert.strictEqual(seven?.commits.nodes?.[0]?.commit.statusCheckRollup?.state, "SUCCESS");
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("says NO to reusing last tick's answer no tick document sent", () => {
+    const changeAtMs = TICK_MS + 31_000;
+    const { layer, sent } = harness({
+      respond: (lookup, atMs) => ({
+        pullRequest: summaryNode(Number(lookup.number), atMs >= changeAtMs ? "SUCCESS" : "PENDING"),
+      }),
+    });
+    return Effect.gen(function* () {
+      const tick = yield* GitHubPullRequestTick.GitHubPullRequestTick;
+      // A group with no scheduled poll: one read 30 s into each tick. Checks change just after
+      // the first read's document; the next tick's read must show it.
+      const states: Array<string | undefined> = [];
+      for (const atMs of [TICK_MS + 30_000, 2 * TICK_MS + 30_000]) {
+        yield* TestClock.setTime(atMs);
+        const read = yield* tick.summary(summaryOf(7)).pipe(Effect.forkChild);
+        yield* TestClock.adjust("50 millis");
+        const seven = yield* Fiber.join(read);
+        states.push(seven?.commits.nodes?.[0]?.commit.statusCheckRollup?.state);
+      }
+      assert.deepStrictEqual(states, ["PENDING", "SUCCESS"]);
+      assert.strictEqual(sent.length, 2);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("says NO to reusing last tick's failure for a read outside a poll", () => {
+    const { layer, sent } = harness({
+      respond: (lookup) => (lookup.number === 404 ? { notFound: true } : answerFor(lookup)),
+    });
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(TICK_MS);
+      const tick = yield* GitHubPullRequestTick.GitHubPullRequestTick;
+      const first = yield* Effect.all(
+        [Effect.exit(poll(tick.summary(summaryOf(404)))), poll(tick.summary(summaryOf(7)))],
+        { concurrency: "unbounded" },
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust(COLLECT_MS);
+      yield* Fiber.join(first);
+      yield* TestClock.setTime(2 * TICK_MS + COLLECT_MS + 5_000);
+      const read = yield* Effect.exit(tick.summary(summaryOf(404))).pipe(Effect.forkChild);
       yield* TestClock.adjust("50 millis");
       yield* Fiber.join(read);
       assert.strictEqual(sent.length, 2);
@@ -502,6 +701,7 @@ describe("GitHubPullRequestTick packing", () => {
     );
     const fetchedWith = (count: number) => ({
       tick: 1,
+      at: 0,
       exit: Exit.succeed({
         repository: { pullRequests: { nodes: Array.from({ length: count }, () => ({})) } },
       }) as never,
