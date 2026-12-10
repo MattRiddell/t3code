@@ -4,6 +4,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -64,15 +65,26 @@ const runSetupAsRoot = (input: {
         : Effect.succeed(entries);
     },
     writeFileString: (path, content) => Effect.sync(() => void files.set(path, content)),
+    realPath: (path) => Effect.succeed(path),
+    stat: (path) =>
+      Effect.succeed({
+        type: "Directory",
+        mode: 0o755,
+        uid: Option.some(path.startsWith("/home/me") ? 1000 : 0),
+        gid: Option.some(path.startsWith("/home/me") ? 1000 : 0),
+      } as FileSystem.File.Info),
   });
   const spawner = ChildProcessSpawner.make((command) =>
     Effect.sync(() => {
       if (command._tag !== "StandardCommand") throw new Error("Expected a standard command");
       const { command: name, args, options } = command;
       commands.push([name, ...args].join(" "));
+      // Root's probe of the browser arrives through setpriv.
+      const program = name === "setpriv" ? args[args.indexOf("--") + 1] : name;
       let output = "";
+      if (program === "id") output = "1000\n";
       if (name === "fc-match") output = "/usr/share/fonts/sans.ttf";
-      if (name === BROWSER) {
+      if (program === BROWSER) {
         output = input.missingAudioLibrary
           ? "error while loading shared libraries: libasound.so.2: cannot open shared object file\n"
           : "Chrome 154\n";

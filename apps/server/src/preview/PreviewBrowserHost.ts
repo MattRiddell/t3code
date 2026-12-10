@@ -1,6 +1,8 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -86,6 +88,7 @@ export type PreviewBrowserHostError =
 
 const MISSING_LIBRARY = /^\s*(\S+) => not found$/gm;
 const LOADER_ERROR = /error while loading shared libraries: ([^:\s]+)/;
+const SETPRIV = "setpriv";
 
 export const diagnoseLaunchFailure = Effect.fn("PreviewBrowserHost.diagnoseLaunchFailure")(
   function* (input: {
@@ -102,31 +105,130 @@ export const diagnoseLaunchFailure = Effect.fn("PreviewBrowserHost.diagnoseLaunc
         : new PreviewBrowserSandboxError({ setupCommand });
     }
     if ((yield* HostProcess.Platform) !== "linux") return undefined;
-    const libraries = yield* missingLibraries(input.executable);
-    return libraries.length === 0
+    const libraries = yield* libraryProbe(input.executable);
+    return libraries === undefined || libraries.length === 0
       ? undefined
       : new PreviewBrowserLibrariesError({ setupCommand, libraries });
   },
 );
 
-/** Detect missing libraries with --version; ldd can report misses that NixOS nix-ld provides. */
-export const missingLibraries = Effect.fn("PreviewBrowserHost.missingLibraries")(function* (
+/**
+ * Whether an account outside `known` belongs to group `gid`. Only the local lists say who is in a
+ * group, so a host that keeps its accounts elsewhere answers undefined.
+ */
+const groupHasOthers = Effect.fn("PreviewBrowserHost.groupHasOthers")(function* (
+  gid: number,
+  known: ReadonlySet<number>,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const read = (file: string) => fs.readFileString(file).pipe(Effect.option);
+  const [groupList, passwdList] = yield* Effect.all([read("/etc/group"), read("/etc/passwd")]);
+  if (Option.isNone(groupList) || Option.isNone(passwdList)) return undefined;
+  const group = groupList.value.split("\n").find((line) => line.split(":")[2] === String(gid));
+  if (group === undefined) return undefined;
+  const uids = new Map<string, number>();
+  for (const line of passwdList.value.split("\n")) {
+    const [name, , uid, primary] = line.split(":");
+    if (name === undefined || uid === undefined) continue;
+    uids.set(name, Number(uid));
+    if (primary === String(gid) && !known.has(Number(uid))) return true;
+  }
+  for (const name of (group.split(":")[3] ?? "").split(",")) {
+    const uid = uids.get(name);
+    if (name !== "" && (uid === undefined || !known.has(uid))) return true;
+  }
+  return false;
+});
+
+/** The one account that can replace `executable` or a directory on its way there. */
+const replacingAccount = Effect.fn("PreviewBrowserHost.replacingAccount")(function* (
   executable: string,
 ) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const owners = new Map<number, number>();
+  const groups = new Set<number>();
+  const seen = new Set<string>();
+  const pending = [executable];
+  // A symlinked path and its target can each have their own owners.
+  while (pending.length > 0) {
+    const current = pending.pop()!;
+    const real = yield* fs.realPath(current).pipe(Effect.orElseSucceed(() => undefined));
+    if (real === undefined) return "several" as const;
+    if (!seen.has(real)) {
+      seen.add(real);
+      const info = yield* fs.stat(real).pipe(Effect.orElseSucceed(() => undefined));
+      if (info === undefined || Option.isNone(info.uid) || Option.isNone(info.gid)) {
+        return "several" as const;
+      }
+      const uid = info.uid.value;
+      const gid = info.gid.value;
+      if (uid !== 0) owners.set(uid, owners.get(uid) ?? gid);
+      // A sticky directory, such as /tmp, lets only an entry's owner replace it.
+      const ownerOnly = info.type === "Directory" && (info.mode & 0o1000) !== 0;
+      if (!ownerOnly && (info.mode & 0o002) !== 0) return "several" as const;
+      // Who else writes through the group is checked once every owner is known.
+      if (!ownerOnly && (info.mode & 0o020) !== 0) groups.add(gid);
+    }
+    // Each symlink on the way there adds the owners of its own target's directories.
+    for (const parent of new Set([path.dirname(current), path.dirname(real)])) {
+      if (parent !== current) pending.push(parent);
+    }
+  }
+  const known = new Set([0, ...owners.keys()]);
+  for (const gid of groups) {
+    if ((yield* groupHasOthers(gid, known)) !== false) return "several" as const;
+  }
+  const [account] = [...owners];
+  if (account === undefined) return "root" as const;
+  return owners.size > 1 ? ("several" as const) : { uid: account[0], gid: account[1] };
+});
+
+/**
+ * Under sudo, setup runs code from the browser cache here only, so the probes drop to the account
+ * that can replace the browser. `setpriv` runs nothing unless every option applies; the `id` check
+ * confirms the drop before the browser itself runs.
+ */
+const libraryProbe = Effect.fn("PreviewBrowserHost.libraryProbe")(function* (executable: string) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const run = (command: string, args: ReadonlyArray<string>) =>
+  const run = (command: string, args: ReadonlyArray<string>, env?: Record<string, string>) =>
     spawner
-      .string(ChildProcess.make(command, args, { stdin: "ignore" }), { includeStderr: true })
+      .string(ChildProcess.make(command, args, { stdin: "ignore", env }), { includeStderr: true })
       .pipe(
         Effect.timeout("5 seconds"),
         Effect.orElseSucceed(() => ""),
       );
-  const loaderError = LOADER_ERROR.exec(yield* run(executable, ["--version"]))?.[1];
+  let asOwner: ReadonlyArray<string> | undefined;
+  let env: Record<string, string> | undefined;
+  if ((yield* HostProcess.UserId) === 0) {
+    const account = yield* replacingAccount(executable);
+    if (account === "several") return undefined;
+    if (account !== "root") {
+      asOwner = [`--reuid=${account.uid}`, `--regid=${account.gid}`, "--clear-groups"];
+      // A dropped probe inherits nothing of root's environment, which may carry credentials.
+      env = { PATH: (yield* HostProcess.Environment).PATH ?? "/usr/bin:/bin" };
+      const id = yield* run(SETPRIV, [...asOwner, "--", "id", "-u"], env);
+      if (id.trim() !== String(account.uid)) return undefined;
+    }
+  }
+  const probe = (args: ReadonlyArray<string>) =>
+    asOwner === undefined
+      ? run(args[0]!, args.slice(1))
+      : run(SETPRIV, [...asOwner, "--", ...args], env);
+  const loaderError = LOADER_ERROR.exec(yield* probe([executable, "--version"]))?.[1];
   if (loaderError === undefined) return [];
-  const listed = [...(yield* run("ldd", [executable])).matchAll(MISSING_LIBRARY)].map(
+  const listed = [...(yield* probe(["ldd", executable])).matchAll(MISSING_LIBRARY)].map(
     (match) => match[1]!,
   );
   return listed.length > 0 ? listed : [loaderError];
+});
+
+/** Detect missing libraries with --version; ldd can report misses that NixOS nix-ld provides. */
+export const missingLibraries = Effect.fn("PreviewBrowserHost.missingLibraries")(function* (
+  executable: string,
+) {
+  // Setup cannot tell which are missing without an account to probe as, so it installs all.
+  return (yield* libraryProbe(executable)) ?? DEBIAN_PACKAGES.map((names) => names[0]!);
 });
 
 export const usernsRestricted = Effect.gen(function* () {
