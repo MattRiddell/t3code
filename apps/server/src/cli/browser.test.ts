@@ -19,8 +19,14 @@ import { browserCommand } from "./browser.ts";
 const USERNS_RESTRICTION = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 const BROWSER_ROOT = "/home/me/.t3/tools/chrome-headless-shell";
 const BROWSER = `${BROWSER_ROOT}/linux64/154/chrome-headless-shell`;
-const AS_ME = "/usr/bin/setpriv --reuid=1000 --regid=1000 --clear-groups --";
+const AS_ME = "/usr/bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs --";
 const LOAD = `apparmor_parser -r ${PreviewBrowserHost.APPARMOR_PROFILE_PATH}`;
+/** The local lists of a host whose one account is `me`, alone in its group. */
+const LOCAL_LISTS = [
+  ["/etc/nsswitch.conf", "passwd: files\ngroup: files\n"],
+  ["/etc/passwd", "me:x:1000:1000::/home/me:/bin/sh\n"],
+  ["/etc/group", "me:x:1000:\n"],
+] as const;
 
 const notFound = (method: string, path: string) =>
   PlatformError.systemError({
@@ -32,23 +38,26 @@ const notFound = (method: string, path: string) =>
 
 /**
  * A French-locale Ubuntu host with the browser in the invoking account's cache and a system font:
- * either the userns restriction on, or the restriction off and the browser missing libasound.
+ * either the userns restriction on, or the restriction off and the browser missing libasound. The
+ * cache's group may write it where stated; its local lists exist only where stated.
  */
 const runSetupAsRoot = (input: {
   readonly profile: string | undefined;
   readonly missingAudioLibrary?: boolean;
   readonly sudoAccount?: boolean;
   readonly cacheMode?: number;
+  readonly localLists?: boolean;
 }) => {
   const environment = {
     SUDO_USER: "me",
     LC_ALL: "fr_FR.UTF-8",
     ...(input.sudoAccount === false ? {} : { SUDO_UID: "1000", SUDO_GID: "1000" }),
   };
-  const files = new Map([
+  const files = new Map<string, string>([
     [USERNS_RESTRICTION, input.missingAudioLibrary ? "0\n" : "1\n"],
     [BROWSER, ""],
     ["/usr/bin/apt-get", ""],
+    ...(input.localLists ? LOCAL_LISTS : []),
   ]);
   if (input.profile !== undefined) {
     files.set(PreviewBrowserHost.APPARMOR_PROFILE_PATH, input.profile);
@@ -59,10 +68,13 @@ const runSetupAsRoot = (input: {
     [`${BROWSER_ROOT}/linux64/154`, ["chrome-headless-shell"]],
   ]);
   const commands: Array<string> = [];
+  // Only the cache carries the mode the input states; the way to it is root's alone.
+  const mode = (path: string) =>
+    path.startsWith(BROWSER_ROOT) ? (input.cacheMode ?? 0o755) : 0o755;
   const info = (path: string) =>
     Effect.succeed({
       type: path === BROWSER ? "File" : "Directory",
-      mode: input.cacheMode ?? 0o755,
+      mode: mode(path),
       uid: Option.some(path.startsWith("/home/me") ? 1000 : 0),
       gid: Option.some(path.startsWith("/home/me") ? 1000 : 0),
     } as FileSystem.File.Info);
@@ -94,6 +106,14 @@ const runSetupAsRoot = (input: {
       let output = "";
       if (program === "id") output = "uid=1000(me) gid=1000(me) groups=1000(me)\n";
       if (name === "fc-match") output = "/usr/share/fonts/sans.ttf";
+      // Root's own check of a path reads the classes of its mode.
+      if (name === "/usr/bin/getfacl") {
+        const asked = String(args.at(-1) ?? "");
+        output =
+          (mode(asked) & 0o020) !== 0
+            ? "user::rwx\ngroup::rwx\nother::r-x\n"
+            : "user::rwx\ngroup::r-x\nother::r-x\n";
+      }
       if (program === BROWSER) {
         output = input.missingAudioLibrary
           ? "error while loading shared libraries: libasound.so.2: cannot open shared object file\n"
@@ -131,7 +151,10 @@ const runSetupAsRoot = (input: {
       profile: files.get(PreviewBrowserHost.APPARMOR_PROFILE_PATH),
       loads: commands.filter((command) => command.startsWith("apparmor_parser")),
       probes: commands.filter((command) => command.startsWith("/usr/bin/setpriv")),
-      browserRuns: commands.filter((command) => command.includes(BROWSER)),
+      // Root names a path to read its access list, which does not run the browser.
+      browserRuns: commands.filter(
+        (command) => command.includes(BROWSER) && !command.startsWith("/usr/bin/getfacl"),
+      ),
       installed: install?.slice(4) ?? [],
       audioPackages: install?.filter((arg) => arg.startsWith("libasound")) ?? [],
     };
@@ -181,7 +204,7 @@ it.effect.each([
   },
   {
     label:
-      "installs every library without running the browser when the account's group can write the cache",
+      "installs every library without running the browser when the account's group can write the cache and no local list says who is in it",
     profile: "profile on disk",
     missingAudioLibrary: true,
     cacheMode: 0o775,
@@ -189,6 +212,20 @@ it.effect.each([
     said: "Installed the browser's libraries.",
     loads: [],
     probes: [],
+    installed: PreviewBrowserHost.DEBIAN_PACKAGES.length,
+    audioPackages: ["libasound2"],
+  },
+  {
+    label:
+      "probes the browser as the account sudo came from when its group alone can write the cache",
+    profile: "profile on disk",
+    missingAudioLibrary: true,
+    cacheMode: 0o775,
+    localLists: true,
+    written: "profile on disk",
+    said: "Installed the browser's libraries.",
+    loads: [],
+    probes: [`${AS_ME} id`, `${AS_ME} ${BROWSER} --version`, `${AS_ME} ldd ${BROWSER}`],
     installed: PreviewBrowserHost.DEBIAN_PACKAGES.length,
     audioPackages: ["libasound2"],
   },
