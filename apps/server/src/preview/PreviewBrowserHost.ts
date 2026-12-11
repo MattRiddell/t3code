@@ -136,84 +136,6 @@ const sudoAccount = Effect.gen(function* () {
   return uid > 0 && uid < 2 ** 32 && gid > 0 && gid < 2 ** 32 ? { uid, gid } : undefined;
 }).pipe(Effect.withSpan("PreviewBrowserHost.sudoAccount"));
 
-/** Where `nss-systemd` reads accounts and group memberships dropped in as files. */
-const USERDB_DIRECTORIES = ["/etc/userdb", "/run/userdb", "/run/host/userdb"];
-
-/** The sources a `nsswitch.conf` line names, without its `[STATUS=ACTION]` tokens. */
-const nameSources = (config: string, database: string) =>
-  (
-    config
-      .split("\n")
-      .map((line) => line.replace(/#.*$/, "").trim().split(":"))
-      .find((fields) => fields[0]?.trim() === database)
-      ?.slice(1)
-      .join(":")
-      .match(/\S+/g) ?? []
-  ).filter((source) => !source.startsWith("["));
-
-/**
- * Whether the local lists name every account and group, which a host that also asks a directory
- * server cannot promise. `systemd` may follow `files`: it adds accounts that exist only while
- * their service runs, and more only through the drop-in directories.
- */
-const localAccountsOnly = Effect.fn("PreviewBrowserHost.localAccountsOnly")(function* () {
-  const fs = yield* FileSystem.FileSystem;
-  const config = yield* fs.readFileString("/etc/nsswitch.conf").pipe(Effect.option);
-  if (Option.isNone(config)) return false;
-  for (const database of ["passwd", "group"]) {
-    const sources = nameSources(config.value, database);
-    if (
-      !sources.includes("files") ||
-      sources.some((source) => source !== "files" && source !== "systemd")
-    ) {
-      return false;
-    }
-  }
-  for (const directory of USERDB_DIRECTORIES) {
-    if (yield* fs.exists(directory).pipe(Effect.orElseSucceed(() => true))) return false;
-  }
-  return true;
-});
-
-/**
- * The accounts outside root that belong to group `gid`, or undefined where that is unknown. Only
- * the local lists say who is in a group, so a host that keeps its accounts elsewhere leaves the
- * members open. So does a group or member the lists do not resolve to ids.
- */
-const groupMembers = Effect.fn("PreviewBrowserHost.groupMembers")(function* (gid: number) {
-  if (!(yield* localAccountsOnly())) return undefined;
-  const fs = yield* FileSystem.FileSystem;
-  const read = (file: string) => fs.readFileString(file).pipe(Effect.option);
-  const [groupList, passwdList] = yield* Effect.all([read("/etc/group"), read("/etc/passwd")]);
-  if (Option.isNone(groupList) || Option.isNone(passwdList)) return undefined;
-  const uids = new Map<string, number>();
-  const members = new Set<number>();
-  for (const line of passwdList.value.split("\n")) {
-    const [name, , uid, primary] = line.split(":");
-    if (name === undefined || uid === undefined) continue;
-    const id = Number(uid);
-    // A name that two records give different ids could log in as either account.
-    const known = uids.get(name);
-    if (known !== undefined && known !== id) return undefined;
-    uids.set(name, id);
-    // An account writes with the group it logs in with.
-    if (primary === String(gid) && id !== 0) members.add(id);
-  }
-  // A lookup answers with the first record of the group, but each record's members belong to it.
-  const records = groupList.value.split("\n").filter((line) => line.split(":")[2] === String(gid));
-  if (records.length === 0) return undefined;
-  for (const record of records) {
-    for (const name of (record.split(":")[3] ?? "").split(",")) {
-      if (name === "") continue;
-      // A member the account list does not name could be any account.
-      const member = uids.get(name);
-      if (member === undefined) return undefined;
-      if (member !== 0) members.add(member);
-    }
-  }
-  return members;
-});
-
 /**
  * The accounts and groups that may write through the group class of one path, from what
  * `getfacl -n` prints for it: an entry with write counts where the mask, if there is one, lets it.
@@ -247,14 +169,13 @@ const groupWriters = (listing: string) => {
 };
 
 /**
- * Whether no account outside root and `account` may write through the group class of `path`, which
- * its access list names: each group with no member outside them, and each named account one of
- * them. Root runs `getfacl` here, by absolute path and with no variable but the system's path. A
- * check that fails or cannot be read answers false.
+ * Whether no account outside root and `account` may write through the group class of `path`: each
+ * named account one of them, and no group, as no file says which processes hold one. Root runs
+ * `getfacl` here, by absolute path and with no variable but the system's path. A check that fails
+ * or cannot be read answers false.
  */
 const groupClassIsTheirs = Effect.fn("PreviewBrowserHost.groupClassIsTheirs")(function* (
   path: string,
-  gid: number,
   account: SudoAccount,
 ) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -279,19 +200,15 @@ const groupClassIsTheirs = Effect.fn("PreviewBrowserHost.groupClassIsTheirs")(fu
   const writers = groupWriters(check.listing);
   if (writers === undefined) return false;
   if ([...writers.users].some((uid) => uid !== 0 && uid !== account.uid)) return false;
-  for (const group of writers.groups) {
-    // A group the list gives no number for is the one that owns the path.
-    const members = yield* groupMembers(group ?? gid);
-    if (members === undefined || [...members].some((uid) => uid !== account.uid)) return false;
-  }
-  return true;
+  // A group that only `account` belongs to may still be held by a process that no list records.
+  return writers.groups.size === 0;
 });
 
 /**
  * What belongs to only root and `account` at `path`: a directory or a regular file, never a link,
  * that one of them owns and that no other account may write: neither other nor, through the group
- * class, a group or named account with a member outside them. Below a directory, each entry must
- * pass too. A path that cannot be read shows nothing.
+ * class, a group or a named account outside them. Below a directory, each entry must pass too. A
+ * path that cannot be read shows nothing.
  */
 const theirs: (
   path: string,
@@ -305,7 +222,7 @@ const theirs: (
   const fs = yield* FileSystem.FileSystem;
   const info = yield* fs.lstat(path).pipe(Effect.option);
   if (Option.isNone(info)) return undefined;
-  const { type, mode, uid, gid } = info.value;
+  const { type, mode, uid } = info.value;
   if (type !== "Directory" && type !== "File") return undefined;
   if (Option.isNone(uid) || (uid.value !== 0 && uid.value !== account.uid)) return undefined;
   // Other accounts write wherever other may.
@@ -314,11 +231,7 @@ const theirs: (
   if (type === "File" && (mode & 0o6000) !== 0) return undefined;
   // The mode's group bits limit the whole group class: an owning group's permissions, or the mask
   // of an access list. Where they let write, only the access list says who else that adds.
-  if ((mode & 0o020) !== 0) {
-    if (Option.isNone(gid) || !(yield* groupClassIsTheirs(path, gid.value, account))) {
-      return undefined;
-    }
-  }
+  if ((mode & 0o020) !== 0 && !(yield* groupClassIsTheirs(path, account))) return undefined;
   if (type === "File" || !contents) return type;
   const names = yield* fs.readDirectory(path).pipe(Effect.option);
   if (Option.isNone(names)) return undefined;

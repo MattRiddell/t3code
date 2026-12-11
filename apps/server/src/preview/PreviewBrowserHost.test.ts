@@ -67,17 +67,6 @@ const ACCOUNTS_CACHE: Readonly<Record<string, Entry>> = {
   [`${DIRECTORY}/locales/en-US.pak`]: { uid: 1000, type: "File", mode: 0o644 },
 };
 
-// The host's local lists: the account, a second one, and a group with both.
-const NSSWITCH = "/etc/nsswitch.conf";
-const PASSWD = "/etc/passwd";
-const GROUPS = "/etc/group";
-const LOCAL_LISTS = {
-  [NSSWITCH]: "passwd: files\ngroup: files\n",
-  [PASSWD]:
-    "root:x:0:0:root:/root:/bin/bash\nme:x:1000:1000::/home/me:/bin/bash\nsam:x:1001:1001::/home/sam:/bin/bash\n",
-  [GROUPS]: "root:x:0:\nme:x:1000:\nsam:x:1001:\ndevs:x:1002:me,sam\n",
-};
-
 /** What `getfacl -n` prints for a path without an access list: the mode's three classes. */
 const baseList = (path: string, entry: Entry | undefined) => {
   const mode = entry?.mode ?? 0o755;
@@ -198,10 +187,8 @@ type Host = {
   readonly unlisted?: string;
   readonly id?: string;
   readonly version?: { readonly text: string; readonly exit: number };
-  /** What differs from the local lists, by file. `undefined` is a file root cannot read. */
-  readonly lists?: Readonly<Record<string, string | undefined>>;
-  /** A directory that holds accounts as files. */
-  readonly userdb?: ReadonlyArray<string>;
+  /** What the host's local account lists hold, by file. Where left out, the host has none. */
+  readonly lists?: Readonly<Record<string, string>>;
   /** What `getfacl` prints for a path where its access list differs from the mode. */
   readonly acl?: Readonly<Record<string, string>>;
   /** A path whose access list root cannot read. */
@@ -223,7 +210,6 @@ const rootProbing = (input: Omit<Host, "label">) => {
         : { text: input.acl?.[path] ?? baseList(path, entries[path]), exit: 0 },
   });
   const recorded = input.sudo ?? { SUDO_UID: "1000", SUDO_GID: "1000" };
-  const files: Readonly<Record<string, string | undefined>> = { ...LOCAL_LISTS, ...input.lists };
   const visited: Array<string> = [];
   // A path or file that cannot be read.
   const missing = (method: string, path: string) =>
@@ -260,10 +246,8 @@ const rootProbing = (input: Omit<Host, "label">) => {
         .map((other) => other.slice(under.length));
       return names.length === 0 ? Effect.fail(missing("readdir", path)) : Effect.succeed(names);
     },
-    // The host's files, where the input states them.
-    exists: (path) => Effect.succeed((input.userdb ?? []).includes(path)),
     readFileString: (path) => {
-      const text = files[path];
+      const text = input.lists?.[path];
       return text === undefined ? Effect.fail(missing("readFile", path)) : Effect.succeed(text);
     },
   });
@@ -366,7 +350,7 @@ const groupWritten = (gid: number) =>
     ]),
   );
 
-/** The cache's root, writable by a group the local lists state. */
+/** The cache's root, writable by its group. */
 const GROUP_WRITTEN = { [CACHE]: { mode: 0o775, gid: 1000 } };
 
 /** What `getfacl -n` prints for the cache's root, with the entries of its access list stated. */
@@ -384,6 +368,13 @@ const listing = (...entries: ReadonlyArray<string>) =>
 
 /** What root asks before it goes on, where the cache's root names who may write it. */
 const ASKING = [acl(CACHE)];
+
+/** The local account lists of a host where the account `me` is alone in its group. */
+const ALONE_IN_GROUP = {
+  "/etc/nsswitch.conf": "passwd: files\ngroup: files\n",
+  "/etc/passwd": "root:x:0:0:root:/root:/bin/bash\nme:x:1000:1000::/home/me:/bin/bash\n",
+  "/etc/group": "root:x:0:\nme:x:1000:\n",
+};
 
 // Each row states a host where only root and the account sudo came from can change the browser,
 // so root probes as that account.
@@ -414,25 +405,6 @@ const onlyTheirs: ReadonlyArray<
     ],
   },
   {
-    label: "a group with the account alone in it can write each path of the cache",
-    entries: groupWritten(1000),
-    asks: [...CACHE_PATHS, EXECUTABLE],
-    commands: DROPPED,
-  },
-  {
-    label: "root's group can write each path of the cache",
-    entries: groupWritten(0),
-    asks: [...CACHE_PATHS, EXECUTABLE],
-    commands: DROPPED,
-  },
-  {
-    label: "a second record of a group with the account alone in it lists the account too",
-    lists: { [GROUPS]: `${LOCAL_LISTS[GROUPS]}mates:x:1000:me\n` },
-    entries: groupWritten(1000),
-    asks: [...CACHE_PATHS, EXECUTABLE],
-    commands: DROPPED,
-  },
-  {
     label: "root's access list on the cache lets the account write",
     entries: { ...cacheOwnedBy(0), [CACHE]: { gid: 0, mode: 0o775 } },
     acl: { [CACHE]: listing("user:1000:rwx", "group::r-x", "mask::rwx") },
@@ -461,30 +433,18 @@ const onlyTheirs: ReadonlyArray<
     commands: DROPPED,
   },
   {
-    label: "the cache's access list lets a group with the account alone in it write",
-    entries: { [CACHE]: { gid: 1002, mode: 0o775 } },
-    acl: { [CACHE]: listing("group::r-x", "group:1000:rwx", "mask::rwx") },
-    asks: [CACHE],
-    commands: DROPPED,
-  },
-  {
     label: "the cache's access list for what it will hold names another account",
-    entries: GROUP_WRITTEN,
+    entries: { ...cacheOwnedBy(0), [CACHE]: { gid: 0, mode: 0o775 } },
     acl: {
       [CACHE]: listing(
-        "group::rwx",
+        "user:1000:rwx",
+        "group::r-x",
+        "mask::rwx",
         "default:user:1001:rwx",
         "default:group::rwx",
         "default:mask::rwx",
       ),
     },
-    asks: [CACHE],
-    commands: DROPPED,
-  },
-  {
-    label: "the local lists come before what systemd adds",
-    lists: { [NSSWITCH]: "passwd: files systemd\ngroup: files systemd\n" },
-    entries: GROUP_WRITTEN,
     asks: [CACHE],
     commands: DROPPED,
   },
@@ -523,6 +483,19 @@ const notTheirs: ReadonlyArray<Host & { readonly commands?: ReadonlyArray<string
   {
     label: "a group with another member can write a directory on the way there",
     entries: { [CACHE]: { mode: 0o775, gid: 1002 } },
+    commands: ASKING,
+  },
+  // A group that only the account belongs to may still be held by a process that no list records.
+  {
+    label: "the lists name the account alone in a group that can write each path of the cache",
+    entries: groupWritten(1000),
+    lists: ALONE_IN_GROUP,
+    commands: ASKING,
+  },
+  {
+    label: "the lists name nobody but root in root's group, which can write the cache",
+    entries: { [CACHE]: { mode: 0o775, gid: 0 } },
+    lists: ALONE_IN_GROUP,
     commands: ASKING,
   },
   {
@@ -585,19 +558,38 @@ const notTheirs: ReadonlyArray<Host & { readonly commands?: ReadonlyArray<string
     commands: ASKING,
   },
   {
+    label: "the cache's access list lets another account write though its group cannot",
+    entries: { [CACHE]: { mode: 0o775, gid: 0 } },
+    acl: { [CACHE]: listing("user:1001:rwx", "group::r-x", "mask::rwx") },
+    commands: ASKING,
+  },
+  {
     label: "the cache's access list lets a group with another member write",
     entries: GROUP_WRITTEN,
     acl: { [CACHE]: listing("group::rwx", "group:1002:rwx", "mask::rwx") },
     commands: ASKING,
   },
   {
-    label: "the cache's access list names a group the local lists lack",
+    label: "the cache's access list denies another account in a group that can write",
+    entries: GROUP_WRITTEN,
+    acl: { [CACHE]: listing("user:1001:r-x", "group::rwx", "mask::rwx") },
+    commands: ASKING,
+  },
+  {
+    label: "the cache's access list lets a group write whose only listed member is the account",
+    entries: { [CACHE]: { gid: 1002, mode: 0o775 } },
+    acl: { [CACHE]: listing("group::r-x", "group:1000:rwx", "mask::rwx") },
+    lists: ALONE_IN_GROUP,
+    commands: ASKING,
+  },
+  {
+    label: "the cache's access list lets a second group write",
     entries: GROUP_WRITTEN,
     acl: { [CACHE]: listing("group::rwx", "group:1003:rwx", "mask::rwx") },
     commands: ASKING,
   },
   {
-    label: "the cache's access list lets an account the local lists lack write",
+    label: "the cache's access list lets a second account write",
     entries: GROUP_WRITTEN,
     acl: { [CACHE]: listing("user:1002:rwx", "group::rwx", "mask::rwx") },
     commands: ASKING,
@@ -630,72 +622,6 @@ const notTheirs: ReadonlyArray<Host & { readonly commands?: ReadonlyArray<string
     label: "the cache's access list says what root cannot read here",
     entries: GROUP_WRITTEN,
     acl: { [CACHE]: "user:nobody:rwx\n" },
-    commands: ASKING,
-  },
-  {
-    label: "the account's group is another account's login group",
-    entries: GROUP_WRITTEN,
-    lists: { [PASSWD]: `${LOCAL_LISTS[PASSWD]}pat:x:1002:1000::/home/pat:/bin/sh\n` },
-    commands: ASKING,
-  },
-  {
-    label: "the account's group lists another account",
-    entries: GROUP_WRITTEN,
-    lists: { [GROUPS]: `${LOCAL_LISTS[GROUPS]}mates:x:1000:sam\n` },
-    commands: ASKING,
-  },
-  {
-    label: "the local lists lack the account's group",
-    entries: GROUP_WRITTEN,
-    lists: { [GROUPS]: "root:x:0:\nsam:x:1001:\ndevs:x:1002:me,sam\n" },
-    commands: ASKING,
-  },
-  {
-    label: "the account's group lists a name the account list lacks",
-    entries: GROUP_WRITTEN,
-    lists: { [GROUPS]: `${LOCAL_LISTS[GROUPS]}mates:x:1000:pat\n` },
-    commands: ASKING,
-  },
-  {
-    label: "two account records give the account's name different ids",
-    entries: GROUP_WRITTEN,
-    lists: { [PASSWD]: `${LOCAL_LISTS[PASSWD]}me:x:1005:1005::/home/me2:/bin/sh\n` },
-    commands: ASKING,
-  },
-  {
-    label: "the account list cannot be read",
-    entries: GROUP_WRITTEN,
-    lists: { [PASSWD]: undefined },
-    commands: ASKING,
-  },
-  {
-    label: "the group list cannot be read",
-    entries: GROUP_WRITTEN,
-    lists: { [GROUPS]: undefined },
-    commands: ASKING,
-  },
-  {
-    label: "the host also asks a directory server for accounts",
-    entries: GROUP_WRITTEN,
-    lists: { [NSSWITCH]: "passwd: files ldap\ngroup: files\n" },
-    commands: ASKING,
-  },
-  {
-    label: "a list names no local files",
-    entries: GROUP_WRITTEN,
-    lists: { [NSSWITCH]: "passwd: systemd\ngroup: files\n" },
-    commands: ASKING,
-  },
-  {
-    label: "a directory holds accounts as files",
-    entries: GROUP_WRITTEN,
-    userdb: ["/etc/userdb"],
-    commands: ASKING,
-  },
-  {
-    label: "the name service's configuration cannot be read",
-    entries: GROUP_WRITTEN,
-    lists: { [NSSWITCH]: undefined },
     commands: ASKING,
   },
 ];

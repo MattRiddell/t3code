@@ -21,12 +21,6 @@ const BROWSER_ROOT = "/home/me/.t3/tools/chrome-headless-shell";
 const BROWSER = `${BROWSER_ROOT}/linux64/154/chrome-headless-shell`;
 const AS_ME = "/usr/bin/setpriv --reuid=1000 --regid=1000 --clear-groups --no-new-privs --";
 const LOAD = `apparmor_parser -r ${PreviewBrowserHost.APPARMOR_PROFILE_PATH}`;
-/** The local lists of a host whose one account is `me`, alone in its group. */
-const LOCAL_LISTS = [
-  ["/etc/nsswitch.conf", "passwd: files\ngroup: files\n"],
-  ["/etc/passwd", "me:x:1000:1000::/home/me:/bin/sh\n"],
-  ["/etc/group", "me:x:1000:\n"],
-] as const;
 
 const notFound = (method: string, path: string) =>
   PlatformError.systemError({
@@ -39,14 +33,13 @@ const notFound = (method: string, path: string) =>
 /**
  * A French-locale Ubuntu host with the browser in the invoking account's cache and a system font:
  * either the userns restriction on, or the restriction off and the browser missing libasound. The
- * cache's group may write it where stated; its local lists exist only where stated.
+ * cache's group may write it where stated.
  */
 const runSetupAsRoot = (input: {
   readonly profile: string | undefined;
   readonly missingAudioLibrary?: boolean;
   readonly sudoAccount?: boolean;
   readonly cacheMode?: number;
-  readonly localLists?: boolean;
 }) => {
   const environment = {
     SUDO_USER: "me",
@@ -57,7 +50,6 @@ const runSetupAsRoot = (input: {
     [USERNS_RESTRICTION, input.missingAudioLibrary ? "0\n" : "1\n"],
     [BROWSER, ""],
     ["/usr/bin/apt-get", ""],
-    ...(input.localLists ? LOCAL_LISTS : []),
   ]);
   if (input.profile !== undefined) {
     files.set(PreviewBrowserHost.APPARMOR_PROFILE_PATH, input.profile);
@@ -204,7 +196,7 @@ it.effect.each([
   },
   {
     label:
-      "installs every library without running the browser when the account's group can write the cache and no local list says who is in it",
+      "installs every library without running the browser when the account's group can write the cache",
     profile: "profile on disk",
     missingAudioLibrary: true,
     cacheMode: 0o775,
@@ -212,20 +204,6 @@ it.effect.each([
     said: "Installed the browser's libraries.",
     loads: [],
     probes: [],
-    installed: PreviewBrowserHost.DEBIAN_PACKAGES.length,
-    audioPackages: ["libasound2"],
-  },
-  {
-    label:
-      "probes the browser as the account sudo came from when its group alone can write the cache",
-    profile: "profile on disk",
-    missingAudioLibrary: true,
-    cacheMode: 0o775,
-    localLists: true,
-    written: "profile on disk",
-    said: "Installed the browser's libraries.",
-    loads: [],
-    probes: [`${AS_ME} id`, `${AS_ME} ${BROWSER} --version`, `${AS_ME} ldd ${BROWSER}`],
     installed: PreviewBrowserHost.DEBIAN_PACKAGES.length,
     audioPackages: ["libasound2"],
   },
