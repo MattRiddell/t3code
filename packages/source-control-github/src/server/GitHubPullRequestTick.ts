@@ -27,8 +27,8 @@ import {
 /**
  * One document a tick: a slice read this tick answers every later caller, and each tick's document
  * also carries the slices wanted in the last few ticks. A read outside a scheduled poll takes last
- * tick's answer, no older than a poll's lag, once its group's poll has started this tick; otherwise
- * its miss goes out on a short window of its own.
+ * tick's answer, no older than a poll's lag, once its group's poll has started this tick and has
+ * not failed; otherwise its miss goes out on a short window of its own.
  */
 
 /** The PR summary fields `getPullRequestSummary` reads. */
@@ -231,6 +231,8 @@ const make = Effect.gen(function* () {
         Effect.map((exits) => {
           // When every slice failed, the document did; only a slice's own failure is an answer.
           const answered = exits.some(Exit.isSuccess);
+          // A failed scheduled document refreshed nothing: this tick's reads stop reusing last tick's.
+          if (!answered && !pending.urgent) polledTicks.delete(pending.group);
           chunk.forEach((entry, index) => {
             const exit = exits[index]!;
             if (answered && entry.generation === generations[index])
@@ -297,6 +299,7 @@ const make = Effect.gen(function* () {
     }).pipe(
       Effect.onExit((exit) => {
         if (Exit.isSuccess(exit)) return Effect.void;
+        if (!pending.urgent) polledTicks.delete(pending.group);
         const owned = new Map(claimed);
         for (const entry of pending.entries) {
           if (entry.pending === pending && entry.inFlight !== undefined)

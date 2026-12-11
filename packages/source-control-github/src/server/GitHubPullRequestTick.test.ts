@@ -77,6 +77,7 @@ const harness = (input: {
   readonly respond: (lookup: Lookup, atMs: number) => Answer;
   readonly responseDelayMs?: number;
   readonly status?: number;
+  readonly statusAt?: (atMs: number) => number | undefined;
 }) => {
   const sent: Array<Sent> = [];
   const http = HttpClient.make((request) =>
@@ -118,9 +119,10 @@ const harness = (input: {
             ]
           : [],
       );
+      const status = input.statusAt?.(atMs) ?? input.status;
       const response =
-        input.status !== undefined && input.status >= 400
-          ? new Response("bad gateway", { status: input.status })
+        status !== undefined && status >= 400
+          ? new Response("bad gateway", { status })
           : new Response(encodeJson(errors.length === 0 ? { data } : { data, errors }), {
               headers: { "content-type": "application/json" },
             });
@@ -632,6 +634,38 @@ describe("GitHubPullRequestTick documents", () => {
       yield* TestClock.adjust("50 millis");
       yield* Fiber.join(read);
       assert.strictEqual(sent.length, 2);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("says NO to reusing last tick's answer after this tick's poll document failed", () => {
+    const { layer, sent } = harness({
+      respond: (lookup, atMs) => ({
+        pullRequest: summaryNode(
+          Number(lookup.number),
+          atMs >= 2 * TICK_MS ? "SUCCESS" : "PENDING",
+        ),
+      }),
+      // This tick's scheduled document fails whole; GitHub has recovered by the urgent read.
+      statusAt: (atMs) =>
+        atMs >= 2 * TICK_MS && atMs < 2 * TICK_MS + COLLECT_MS + 2_000 ? 502 : undefined,
+    });
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(2 * TICK_MS - 10_000);
+      const tick = yield* GitHubPullRequestTick.GitHubPullRequestTick;
+      const first = yield* poll(tick.summary(summaryOf(7))).pipe(Effect.forkChild);
+      yield* TestClock.adjust("5 seconds");
+      yield* Fiber.join(first);
+      yield* TestClock.setTime(2 * TICK_MS + 1_000);
+      const failed = yield* Effect.exit(poll(tick.summary(summaryOf(8)))).pipe(Effect.forkChild);
+      yield* TestClock.adjust(COLLECT_MS);
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(failed)));
+      const before = sent.length;
+      yield* TestClock.setTime(2 * TICK_MS + COLLECT_MS + 5_000);
+      const read = yield* tick.summary(summaryOf(7)).pipe(Effect.forkChild);
+      yield* TestClock.adjust("1 second");
+      const seven = yield* Fiber.join(read);
+      assert.strictEqual(seven?.commits.nodes?.[0]?.commit.statusCheckRollup?.state, "SUCCESS");
+      assert.strictEqual(sent.length, before + 1);
     }).pipe(Effect.provide(layer));
   });
 
