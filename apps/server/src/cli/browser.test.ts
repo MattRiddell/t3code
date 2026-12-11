@@ -83,7 +83,7 @@ const runSetupAsRoot = (input: {
       const { command: name, args, options } = command;
       commands.push([name, ...args].join(" "));
       // Root's probe of the browser arrives through setpriv.
-      const program = name === "setpriv" ? args[args.indexOf("--") + 1] : name;
+      const program = name === "/usr/bin/setpriv" ? args[args.indexOf("--") + 1] : name;
       let output = "";
       if (program === "id") output = "uid=1000(me) gid=1000(me) groups=1000(me)\n";
       if (name === "fc-match") output = "/usr/share/fonts/sans.ttf";
