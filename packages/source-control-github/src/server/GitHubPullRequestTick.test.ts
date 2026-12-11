@@ -721,6 +721,34 @@ describe("GitHubPullRequestTick documents", () => {
     }).pipe(Effect.provide(layer));
   });
 
+  it.effect("says a PR missing from a visible repository is not a credential problem", () => {
+    const { layer } = harness({
+      respond: (lookup) =>
+        lookup.number === 404
+          ? { pullRequest: null }
+          : lookup.number === 403
+            ? null
+            : answerFor(lookup),
+    });
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(TICK_MS + 100_000);
+      const tick = yield* GitHubPullRequestTick.GitHubPullRequestTick;
+      const reads = yield* Effect.all(
+        [Effect.flip(tick.summary(summaryOf(404))), tick.summary(summaryOf(403))],
+        { concurrency: "unbounded" },
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust("50 millis");
+      const [missing, hidden] = yield* Fiber.join(reads);
+      assert.strictEqual(missing._tag, "GitHubApiNotFoundError");
+      assert.isTrue(
+        missing._tag === "GitHubApiNotFoundError" && missing.repositoryVisible === true,
+      );
+      assert.isUndefined(missing._tag === "GitHubApiNotFoundError" ? missing.accessHint : "hint");
+      // NO twin: a repository GitHub did not show stays null, so the API keeps the credential hint.
+      assert.isNull(hidden);
+    }).pipe(Effect.provide(layer));
+  });
+
   it.effect("says NO to keeping a document that failed in transport", () => {
     const { layer, sent } = harness({ respond: answerFor, status: 502 });
     return Effect.gen(function* () {

@@ -173,7 +173,10 @@ export class GitHubPullRequestTick extends Context.Service<
       readonly first: number;
       readonly allowReserve?: boolean | undefined;
     }) => Effect.Effect<ReadonlyArray<unknown> | null, TickError>;
-    /** The PR's summary, or null when the repository or PR cannot be read. */
+    /**
+     * The PR's summary, or null when the repository cannot be read. A PR missing from a repository
+     * GitHub did read fails as not found with `repositoryVisible`, so no credential hint is shown.
+     */
     readonly summary: (input: {
       readonly host: string;
       readonly owner: string;
@@ -411,7 +414,7 @@ const make = Effect.gen(function* () {
     );
 
   const summary: GitHubPullRequestTick["Service"]["summary"] = (input) =>
-    Effect.map(
+    Effect.flatMap(
       read(
         input.host,
         "summary",
@@ -428,7 +431,18 @@ const make = Effect.gen(function* () {
         },
         undefined,
       ),
-      (value) => value.repository?.pullRequest ?? null,
+      (value) =>
+        value.repository == null
+          ? Effect.succeed(null)
+          : value.repository.pullRequest == null
+            ? Effect.fail(
+                new GitHubRequestPolicy.GitHubApiNotFoundError({
+                  host: input.host,
+                  operation: "getPullRequestSummary",
+                  repositoryVisible: true,
+                }),
+              )
+            : Effect.succeed(value.repository.pullRequest),
     );
 
   const forgetHead: GitHubPullRequestTick["Service"]["forgetHead"] = (input) =>
