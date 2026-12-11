@@ -186,8 +186,12 @@ export default defineConfig({
     // In order, so lint reads the formatted file. CI lint failures cost a full round trip.
     "*": ["vp fmt --no-error-on-unmatched-pattern", "vp lint --no-error-on-unmatched-pattern"],
     // knip checks the whole repo, so it takes no file list. Any code or manifest change can leave
-    // a file, export, or dependency unused.
-    "{*.{js,jsx,ts,tsx,mjs,cjs,mts,cts},package.json,knip.jsonc}": () => "vp run knip:check",
+    // a file, export, or dependency unused. --staged: see scripts/knip-check.ts (#100488); the
+    // extra globs cover its REPO_WIDE_INPUT, so the hook refuses those when it leaves any out.
+    // patches/** has its own entry: a glob with a slash matches full paths, not basenames.
+    "{*.{js,jsx,ts,tsx,mjs,cjs,mts,cts},package.json,knip.json,knip.jsonc,pnpm-workspace.yaml,tsconfig*.json,.gitignore}":
+      () => "vp run knip:check --staged",
+    "patches/**": () => "vp run knip:check --staged",
   },
   fmt: {
     ignorePatterns: [

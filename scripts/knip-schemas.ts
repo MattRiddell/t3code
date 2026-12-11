@@ -131,6 +131,9 @@ const PreprocessorOptions = Schema.Struct({
   exportWorkspaces: Schema.optional(Schema.Array(Schema.String)),
   // Where schema verdicts are kept between runs.
   verdicts: Schema.optional(Schema.String),
+  // Where the reported issue count is written: knip exits 2 without judging the issues when
+  // a config fails to load, and knip-check.ts judges them when only left-out workspaces failed.
+  issueCount: Schema.optional(Schema.String),
 });
 const decodeOptions = Schema.decodeUnknownEffect(Schema.fromJsonString(PreprocessorOptions));
 
@@ -203,9 +206,11 @@ const dropSchemas = Effect.fn("knipSchemas.dropSchemas")(function* (
 ) {
   const fs = yield* FileSystem.FileSystem;
   const digest = yield* Digest.Digest;
-  const { exportWorkspaces, verdicts: verdictsPath } = options.preprocessorOptions
-    ? yield* decodeOptions(options.preprocessorOptions)
-    : {};
+  const {
+    exportWorkspaces,
+    verdicts: verdictsPath,
+    issueCount: issueCountPath,
+  } = options.preprocessorOptions ? yield* decodeOptions(options.preprocessorOptions) : {};
 
   if (exportWorkspaces) {
     for (const category of EXPORT_CATEGORIES) {
@@ -328,6 +333,13 @@ const dropSchemas = Effect.fn("knipSchemas.dropSchemas")(function* (
       }
       if (Object.keys(issues).length === 0) delete options.issues[category][filePath];
     }
+  }
+  if (issueCountPath) {
+    let count = 0;
+    for (const [category, reported] of Object.entries(options.report)) {
+      if (reported) count += options.counters[category as keyof typeof options.counters];
+    }
+    yield* fs.writeFileString(issueCountPath, String(count));
   }
   return options;
 });
