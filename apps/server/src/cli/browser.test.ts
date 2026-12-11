@@ -19,6 +19,8 @@ import { browserCommand } from "./browser.ts";
 const USERNS_RESTRICTION = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 const BROWSER_ROOT = "/home/me/.t3/tools/chrome-headless-shell";
 const BROWSER = `${BROWSER_ROOT}/linux64/154/chrome-headless-shell`;
+const AS_ME = "/usr/bin/setpriv --reuid=1000 --regid=1000 --clear-groups --";
+const LOAD = `apparmor_parser -r ${PreviewBrowserHost.APPARMOR_PROFILE_PATH}`;
 
 const notFound = (method: string, path: string) =>
   PlatformError.systemError({
@@ -29,19 +31,24 @@ const notFound = (method: string, path: string) =>
   });
 
 /**
- * A French-locale Ubuntu host with the browser installed and a system font: either the userns
- * restriction on, or the restriction off and the browser missing libasound.
+ * A French-locale Ubuntu host with the browser in the invoking account's cache and a system font:
+ * either the userns restriction on, or the restriction off and the browser missing libasound.
  */
 const runSetupAsRoot = (input: {
   readonly profile: string | undefined;
   readonly missingAudioLibrary?: boolean;
+  readonly sudoAccount?: boolean;
+  readonly cacheMode?: number;
 }) => {
-  const environment = { SUDO_USER: "me", LC_ALL: "fr_FR.UTF-8" };
+  const environment = {
+    SUDO_USER: "me",
+    LC_ALL: "fr_FR.UTF-8",
+    ...(input.sudoAccount === false ? {} : { SUDO_UID: "1000", SUDO_GID: "1000" }),
+  };
   const files = new Map([
     [USERNS_RESTRICTION, input.missingAudioLibrary ? "0\n" : "1\n"],
     [BROWSER, ""],
     ["/usr/bin/apt-get", ""],
-    ["/etc/passwd", "root:x:0:0:root:/root:/bin/bash\nme:x:1000:1000::/home/me:/bin/bash\n"],
   ]);
   if (input.profile !== undefined) {
     files.set(PreviewBrowserHost.APPARMOR_PROFILE_PATH, input.profile);
@@ -49,12 +56,13 @@ const runSetupAsRoot = (input: {
   const directories = new Map([
     [BROWSER_ROOT, ["linux64"]],
     [`${BROWSER_ROOT}/linux64`, ["154"]],
+    [`${BROWSER_ROOT}/linux64/154`, ["chrome-headless-shell"]],
   ]);
   const commands: Array<string> = [];
   const info = (path: string) =>
     Effect.succeed({
-      type: "Directory",
-      mode: 0o755,
+      type: path === BROWSER ? "File" : "Directory",
+      mode: input.cacheMode ?? 0o755,
       uid: Option.some(path.startsWith("/home/me") ? 1000 : 0),
       gid: Option.some(path.startsWith("/home/me") ? 1000 : 0),
     } as FileSystem.File.Info);
@@ -75,7 +83,6 @@ const runSetupAsRoot = (input: {
     writeFileString: (path, content) => Effect.sync(() => void files.set(path, content)),
     realPath: (path) => Effect.succeed(path),
     lstat: info,
-    stat: info,
   });
   const spawner = ChildProcessSpawner.make((command) =>
     Effect.sync(() => {
@@ -94,7 +101,7 @@ const runSetupAsRoot = (input: {
       }
       if (name === "apt-cache" && args[1] === "libasound2") {
         const locale = options.env?.LC_ALL ?? environment.LC_ALL;
-        output = locale === "C" ? "Candidate: 1.2.8-1\n" : "Candidat : 1.2.8-1\n";
+        output = locale === "C" ? "Candidate: 1.2.8-1\n" : "Candidat : 1.2.8-1\n";
       }
       return ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(1),
@@ -118,14 +125,15 @@ const runSetupAsRoot = (input: {
       "--base-dir",
       "/home/me/.t3",
     ]);
+    const install = commands.find((command) => command.startsWith("apt-get install "))?.split(" ");
     return {
       output: (yield* TestConsole.logLines).join("\n"),
       profile: files.get(PreviewBrowserHost.APPARMOR_PROFILE_PATH),
       loads: commands.filter((command) => command.startsWith("apparmor_parser")),
-      audioPackages: commands
-        .find((command) => command.startsWith("apt-get install "))
-        ?.split(" ")
-        .filter((arg) => arg.startsWith("libasound")),
+      probes: commands.filter((command) => command.startsWith("/usr/bin/setpriv")),
+      browserRuns: commands.filter((command) => command.includes(BROWSER)),
+      installed: install?.slice(4) ?? [],
+      audioPackages: install?.filter((arg) => arg.startsWith("libasound")) ?? [],
     };
   }).pipe(
     Effect.provideService(HostProcess.Platform, "linux"),
@@ -137,20 +145,62 @@ const runSetupAsRoot = (input: {
   );
 };
 
-const LOAD = `apparmor_parser -r ${PreviewBrowserHost.APPARMOR_PROFILE_PATH}`;
-
 it.effect.each([
   {
     label: "writes and loads a missing profile",
     profile: undefined,
     written: PreviewBrowserHost.APPARMOR_PROFILE,
     said: "Wrote and loaded",
+    loads: [LOAD],
+    probes: [`${AS_ME} id`, `${AS_ME} ${BROWSER} --version`],
+    installed: 0,
+    audioPackages: [],
+  },
+  {
+    label: "probes the browser as the account sudo came from",
+    profile: "profile on disk",
+    missingAudioLibrary: true,
+    written: "profile on disk",
+    said: "Installed the browser's libraries.",
+    loads: [],
+    probes: [`${AS_ME} id`, `${AS_ME} ${BROWSER} --version`, `${AS_ME} ldd ${BROWSER}`],
+    installed: PreviewBrowserHost.DEBIAN_PACKAGES.length,
+    audioPackages: ["libasound2"],
+  },
+  {
+    label: "installs every library without running the browser when sudo recorded no account",
+    profile: "profile on disk",
+    missingAudioLibrary: true,
+    sudoAccount: false,
+    written: "profile on disk",
+    said: "Installed the browser's libraries.",
+    loads: [],
+    probes: [],
+    installed: PreviewBrowserHost.DEBIAN_PACKAGES.length,
+    audioPackages: ["libasound2"],
+  },
+  {
+    label:
+      "installs every library without running the browser when the account's group can write the cache",
+    profile: "profile on disk",
+    missingAudioLibrary: true,
+    cacheMode: 0o775,
+    written: "profile on disk",
+    said: "Installed the browser's libraries.",
+    loads: [],
+    probes: [],
+    installed: PreviewBrowserHost.DEBIAN_PACKAGES.length,
+    audioPackages: ["libasound2"],
   },
 ])("t3 browser setup as root $label", (input) =>
   Effect.gen(function* () {
-    const result = yield* runSetupAsRoot({ profile: input.profile });
-    expect(result.loads).toEqual([LOAD]);
+    const result = yield* runSetupAsRoot(input);
+    expect(result.loads).toEqual(input.loads);
     expect(result.profile).toBe(input.written);
+    expect(result.probes).toEqual(input.probes);
+    expect(result.browserRuns).toEqual(input.probes.filter((command) => command.includes(BROWSER)));
+    expect(result.installed).toHaveLength(input.installed);
+    expect(result.installed.filter((name) => name === "libasound2")).toEqual(input.audioPackages);
     expect(result.output).toContain(input.said);
     expect(result.output).toContain("This host is ready for T3's browser.");
   }),
