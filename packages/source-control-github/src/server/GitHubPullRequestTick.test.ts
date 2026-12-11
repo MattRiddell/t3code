@@ -669,6 +669,37 @@ describe("GitHubPullRequestTick documents", () => {
     }).pipe(Effect.provide(layer));
   });
 
+  it.effect("keeps a newer poll's mark when an older poll document fails", () => {
+    const { layer, sent } = harness({
+      respond: answerFor,
+      responseDelayMs: 2_000,
+      // Only the older document, sent at the boundary's collect window, fails.
+      statusAt: (atMs) => (atMs === 2 * TICK_MS + COLLECT_MS ? 502 : undefined),
+    });
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(TICK_MS + 1_000);
+      const tick = yield* GitHubPullRequestTick.GitHubPullRequestTick;
+      const first = yield* poll(tick.summary(summaryOf(7))).pipe(Effect.forkChild);
+      yield* TestClock.adjust("30 seconds");
+      yield* Fiber.join(first);
+      yield* TestClock.setTime(2 * TICK_MS + 1_000);
+      const older = yield* Effect.exit(poll(tick.summary(summaryOf(8)))).pipe(Effect.forkChild);
+      // The older document is in flight when a newer poll queues its own and marks the group.
+      yield* TestClock.setTime(2 * TICK_MS + COLLECT_MS + 1_000);
+      const newer = yield* poll(tick.summary(summaryOf(9))).pipe(Effect.forkChild);
+      yield* TestClock.setTime(2 * TICK_MS + COLLECT_MS + 3_000);
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(older)));
+      const before = sent.length;
+      // The newer poll still refreshes this tick, so a read outside a poll reuses last tick's.
+      const read = yield* tick.summary(summaryOf(7)).pipe(Effect.forkChild);
+      yield* TestClock.adjust("50 millis");
+      assert.strictEqual(sent.length, before);
+      yield* TestClock.adjust("10 seconds");
+      yield* Fiber.join(read);
+      yield* Fiber.join(newer);
+    }).pipe(Effect.provide(layer));
+  });
+
   it.effect("keeps a pull request GitHub cannot find for the tick, and answers the rest", () => {
     const { layer, sent } = harness({
       respond: (lookup) => (lookup.number === 404 ? { notFound: true } : answerFor(lookup)),

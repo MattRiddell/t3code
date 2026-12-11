@@ -197,8 +197,13 @@ const make = Effect.gen(function* () {
 
   const entries = new Map<string, Entry>();
   const pendings = new Map<string, Pending>();
-  /** The last tick each group queued a scheduled poll document: reuse needs this tick's. */
-  const polledTicks = new Map<string, number>();
+  /** The last tick each group queued a scheduled poll document, and which: reuse needs this tick's. */
+  const polledTicks = new Map<string, { readonly tick: number; readonly pending: Pending }>();
+  /** A failed scheduled document unmarks its group only while the mark is still its own. */
+  const unmarkPolled = (pending: Pending) => {
+    if (!pending.urgent && polledTicks.get(pending.group)?.pending === pending)
+      polledTicks.delete(pending.group);
+  };
 
   const evict = (tick: number) => {
     for (const [key, entry] of entries) {
@@ -232,7 +237,7 @@ const make = Effect.gen(function* () {
           // When every slice failed, the document did; only a slice's own failure is an answer.
           const answered = exits.some(Exit.isSuccess);
           // A failed scheduled document refreshed nothing: this tick's reads stop reusing last tick's.
-          if (!answered && !pending.urgent) polledTicks.delete(pending.group);
+          if (!answered) unmarkPolled(pending);
           chunk.forEach((entry, index) => {
             const exit = exits[index]!;
             if (answered && entry.generation === generations[index])
@@ -299,7 +304,7 @@ const make = Effect.gen(function* () {
     }).pipe(
       Effect.onExit((exit) => {
         if (Exit.isSuccess(exit)) return Effect.void;
-        if (!pending.urgent) polledTicks.delete(pending.group);
+        unmarkPolled(pending);
         const owned = new Map(claimed);
         for (const entry of pending.entries) {
           if (entry.pending === pending && entry.inFlight !== undefined)
@@ -351,7 +356,7 @@ const make = Effect.gen(function* () {
     // once its group's poll has started this tick, so that tick still refreshes it. A group with
     // no poll yet this tick is refreshed by the read's own short-window document, at a boundary
     // too, and that answer serves every later caller in the tick.
-    const polledNow = polledTicks.get(group) === tick;
+    const polledNow = polledTicks.get(group)?.tick === tick;
     if (
       urgent &&
       fetched?.tick === tick - 1 &&
@@ -378,7 +383,7 @@ const make = Effect.gen(function* () {
     entry.pending = pending;
     // Only a scheduled read that queues its document marks the group polled; one served from
     // this tick's cache sends nothing, so it must not let other reads reuse last tick.
-    if (scheduledPoll) polledTicks.set(group, tick);
+    if (scheduledPoll) polledTicks.set(group, { tick, pending });
     const deferred = (entry.inFlight ??= Deferred.makeUnsafe<SliceValue, TickError>());
     if (opened) yield* Effect.forkIn(send(pending), scope);
     return yield* Deferred.await(deferred);
