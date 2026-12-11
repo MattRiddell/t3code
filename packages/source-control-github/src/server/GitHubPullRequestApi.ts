@@ -84,6 +84,7 @@ import {
   isSubjectOfPullRequest,
   LenientPullRequestList,
   LenientPullRequestSearch,
+  LenientPullRequestSearchWithStacks,
   pageRows,
   pullRequestLookup,
   toLabelCandidates,
@@ -1141,7 +1142,11 @@ const GRAPHQL_MERGE_METHODS: Partial<
 
 const PullRequestGraphQLGroup = GraphQLGroup.merge(
   PullRequestBatchesGraphQLGroup,
-  GraphQLGroup.make(LenientPullRequestSearch, LenientPullRequestList),
+  GraphQLGroup.make(
+    LenientPullRequestSearch,
+    LenientPullRequestSearchWithStacks,
+    LenientPullRequestList,
+  ),
   PullRequestReadsGraphQLGroup,
   PullRequestAgentReadsGraphQLGroup,
   PullRequestReviewsGraphQLGroup,
@@ -1192,11 +1197,19 @@ export const make = Effect.gen(function* () {
       const unavailable = () => new GitHubViewerLoginUnavailableError({ cwd: input.cwd });
       const host = input.host.toLowerCase();
       // A pinned credential is never handed on to another, so pick one that reaches the repository.
-      const { token, fingerprint: key } =
-        input.repository === undefined
-          ? yield* api.credential(host)
-          : yield* appAccess.credentialFor(host, input.repository);
-      const credential = { host, token, credentialFingerprint: key };
+      const {
+        token,
+        fingerprint: key,
+        source,
+      } = input.repository === undefined
+        ? yield* api.credential(host)
+        : yield* appAccess.credentialFor(host, input.repository);
+      const credential = {
+        host,
+        token,
+        credentialFingerprint: key,
+        ...(source === undefined ? {} : { source }),
+      };
       return yield* Effect.acquireUseRelease(
         Effect.sync(() => {
           const lock = identityLocks.get(key) ?? { gate: Semaphore.makeUnsafe(1), users: 0 };
@@ -1261,13 +1274,16 @@ export const make = Effect.gen(function* () {
     use,
   ) =>
     captureVerifiedCredential(input).pipe(
-      Effect.flatMap(({ host, token, accountId, viewer, credentialFingerprint }) =>
+      Effect.flatMap(({ host, token, source, accountId, viewer, credentialFingerprint }) =>
         use({ accountId, viewer, credentialFingerprint }).pipe(
           Effect.provideService(SourceControlRateLimit.CredentialScope, credentialFingerprint),
           Effect.provideService(GitHubRequestPolicy.PinnedGitHubCredential, {
             host,
             token,
             credentialFingerprint,
+            ...(source === undefined ? {} : { source }),
+            // Verified above, so a not-found under this pin can name the account exactly.
+            account: viewer,
           }),
         ),
       ),
@@ -1988,6 +2004,7 @@ export const make = Effect.gen(function* () {
                 host: input.host,
                 operation: input.operation,
                 githubErrors: GitHubGraphQlClient.describeErrors(error),
+                ...GitHubGraphQlClient.refusedCredential(error),
               })
             : readError(input.cwd, input.operation, error),
       ),
@@ -2010,6 +2027,8 @@ export const make = Effect.gen(function* () {
         ...lookup,
         stacks: input.host.toLowerCase() === "github.com",
       });
+      // Null means GitHub did not show the repository; a PR missing from a visible one already
+      // failed in the tick with `repositoryVisible`.
       if (pullRequest === null) {
         return yield* new GitHubRequestPolicy.GitHubApiNotFoundError({
           host: input.host,
@@ -2341,6 +2360,7 @@ export const make = Effect.gen(function* () {
       const seenAt = new Set(input.cursor?.seenAt ?? []);
       const isSeen = (item: GitHubPullRequestListItem) =>
         item.updatedAt === input.cursor?.updatedBefore && seenAt.has(item.number);
+      // Stack badges come from their own batched read below, for the rows that stay.
       const read = (
         continues: boolean,
         requestedRows = input.limit + 1 + (continues ? seenAt.size : 0),
@@ -2352,8 +2372,6 @@ export const make = Effect.gen(function* () {
                   q: query,
                   first: pageRows(rows),
                   after,
-                  // Stack badges come from their own batched read below, for the rows that stay.
-                  stacks: false,
                   stats: true,
                 })
                 .pipe(Effect.map((result) => toPage(toPullRequestRows(result.search))))
@@ -2364,7 +2382,6 @@ export const make = Effect.gen(function* () {
                   states: LIST_STATES[input.state],
                   first: pageRows(rows),
                   after,
-                  stacks: false,
                   stats: true,
                 })
                 .pipe(
@@ -2450,7 +2467,7 @@ export const make = Effect.gen(function* () {
       // read, so a token changed mid-read does not split it; the app keeps the policy's fallback.
       const host = normalizeHost(input.host);
       return api.credential(host).pipe(
-        Effect.flatMap(({ token, fingerprint, source }) =>
+        Effect.flatMap(({ token, fingerprint, source, account }) =>
           source === undefined || source === "app"
             ? listed
             : listed.pipe(
@@ -2459,6 +2476,7 @@ export const make = Effect.gen(function* () {
                   token,
                   credentialFingerprint: fingerprint,
                   source,
+                  ...(account === undefined ? {} : { account }),
                 }),
               ),
         ),
@@ -2489,24 +2507,30 @@ export const make = Effect.gen(function* () {
       } = yield* collect(
         Math.min(input.limit + 1, PULL_REQUEST_SEARCH_MAX_ROWS) + seenAt.size,
         (after, rows) =>
-          client
-            .PullRequestSearch({ q: query, first: pageRows(rows), after, stacks, stats: false })
-            .pipe(
-              graphql({ ...input, operation: "searchPullRequests" }),
-              Effect.map(({ search }) => {
-                const page = toPullRequestRows(search);
-                // A short page that says it has more is where this read stops, not a gap to read past.
-                const short = page.endCursor !== null && page.rawCount < pageRows(rows);
-                if (short) endedShort = true;
-                return {
-                  items: page.rows.flatMap(({ item, repository }) =>
-                    repository === null ? [] : [{ ...item, repository }],
-                  ),
-                  rawCount: page.rawCount,
-                  endCursor: short ? null : page.endCursor,
-                };
-              }),
-            ),
+          (stacks
+            ? client.PullRequestSearchWithStacks({
+                q: query,
+                first: pageRows(rows),
+                after,
+                stats: false,
+              })
+            : client.PullRequestSearch({ q: query, first: pageRows(rows), after, stats: false })
+          ).pipe(
+            graphql({ ...input, operation: "searchPullRequests" }),
+            Effect.map(({ search }) => {
+              const page = toPullRequestRows(search);
+              // A short page that says it has more is where this read stops, not a gap to read past.
+              const short = page.endCursor !== null && page.rawCount < pageRows(rows);
+              if (short) endedShort = true;
+              return {
+                items: page.rows.flatMap(({ item, repository }) =>
+                  repository === null ? [] : [{ ...item, repository }],
+                ),
+                rawCount: page.rawCount,
+                endCursor: short ? null : page.endCursor,
+              };
+            }),
+          ),
       );
       const items = rawItems.filter(
         (item) =>
@@ -3263,7 +3287,7 @@ export const make = Effect.gen(function* () {
               }),
               // Sign-in and rate-limit failures fail the call; the rest are this check's.
               Effect.catchTags({
-                GitHubApiNotFoundError: (error) => missingLog(check, jobId, error.message),
+                GitHubApiNotFoundError: (error) => missingLog(check, jobId, error.withinRepository),
                 GitHubApiResponseError: (error) => missingLog(check, jobId, error.message),
               }),
             );
@@ -3288,7 +3312,7 @@ export const make = Effect.gen(function* () {
               Effect.map((job) => ({ check, jobId, runId: job.run_id, detail: null })),
               Effect.catchTags({
                 GitHubApiNotFoundError: (error) =>
-                  Effect.succeed({ check, jobId, runId: null, detail: error.message }),
+                  Effect.succeed({ check, jobId, runId: null, detail: error.withinRepository }),
                 GitHubApiResponseError: (error) =>
                   Effect.succeed({ check, jobId, runId: null, detail: error.message }),
                 SchemaError: () => Effect.succeed({ check, jobId, runId: null, detail: NOT_A_JOB }),
@@ -3307,7 +3331,7 @@ export const make = Effect.gen(function* () {
         api.rest({ host: input.host, operation: "rerunChecks", method: "POST", path }).pipe(
           Effect.as<string | null>(null),
           Effect.catchTags({
-            GitHubApiNotFoundError: (error) => Effect.succeed(error.message),
+            GitHubApiNotFoundError: (error) => Effect.succeed(error.withinRepository),
             GitHubApiResponseError: (error) => Effect.succeed(error.message),
           }),
         );

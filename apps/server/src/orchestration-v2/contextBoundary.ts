@@ -1,4 +1,8 @@
-import type { OrchestrationV2Run, OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import type {
+  OrchestrationV2Run,
+  OrchestrationV2ThreadProjection,
+  ScheduledTaskId,
+} from "@t3tools/contracts";
 
 import { cancelledBeforeStart } from "./RestartBackgroundNote.ts";
 
@@ -12,8 +16,16 @@ export function isScheduledFreshRun(
 ): boolean {
   if (run.freshContext !== true) return false;
   if (run.selectionScope === "run") return true;
+  return scheduledRunTaskId(run, turnItems) !== undefined;
+}
+
+/** The schedule that sent the run's prompt, when one did. */
+export function scheduledRunTaskId(
+  run: Pick<OrchestrationV2Run, "id" | "userMessageId">,
+  turnItems: OrchestrationV2ThreadProjection["turnItems"],
+): ScheduledTaskId | undefined {
   // A steering restart replaces userMessageId; the run's first prompt still records its origin.
-  // A command read loads these prompts for every fresh-context run.
+  // A command read loads these prompts for every fresh-context run and the thread's first run.
   let prompt: OrchestrationV2ThreadProjection["turnItems"][number] | undefined;
   for (const item of turnItems) {
     if (item.type !== "user_message") continue;
@@ -23,7 +35,7 @@ export function isScheduledFreshRun(
       prompt = item;
     }
   }
-  return prompt?.type === "user_message" && prompt.scheduledTaskId !== undefined;
+  return prompt?.type === "user_message" ? prompt.scheduledTaskId : undefined;
 }
 
 /** Ordinal of the latest started fresh-context run. Runs before it never reach a provider again. */

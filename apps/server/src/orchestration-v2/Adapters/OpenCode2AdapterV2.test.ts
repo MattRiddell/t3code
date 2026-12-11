@@ -559,6 +559,24 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }),
   );
 
+  it.effect("keeps the first line's indentation of a multi-line prompt", () =>
+    Effect.gen(function* () {
+      const fragment = '    if ready:\n        print("go")';
+      const { runtime, thread } = yield* resumed([
+        out("session.prompt", { sessionID: SESSION, text: fragment }),
+        promptAccepted,
+        event("session.execution.succeeded", { sessionID: SESSION }),
+      ]);
+      const terminal = yield* terminalOf(runtime).pipe(Effect.forkScoped);
+      const input = turnInput(thread);
+      yield* runtime.startTurn({
+        ...input,
+        message: { ...input.message, text: `\n${fragment}\n` },
+      });
+      assert.equal((yield* Fiber.join(terminal))?.status, "completed");
+    }),
+  );
+
   it.effect("resumes through OpenCode with an empty native prompt", () =>
     Effect.gen(function* () {
       const { runtime, thread } = yield* resumed([
@@ -2065,22 +2083,35 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }),
   );
 
-  it.effect("ends the turn when an answer to its request cannot be delivered", () =>
+  it.effect.each([
+    {
+      name: "approval",
+      request: shellAskEvent,
+      method: "permission.reply",
+      body: { sessionID: SESSION, requestID: shellAsk.data.id, decision: "once" },
+      response: { decision: "accept" },
+      outcome: "Success",
+    },
+    {
+      name: "form",
+      request: event("form.created", { form: colorForm }),
+      method: "session.form.reply",
+      body: { sessionID: SESSION, formID: colorForm.id, answer: { q0: "Red" } },
+      response: { answers: { q0: "Red" } },
+      outcome: "Failure",
+    },
+  ] as const)("ends the turn when the $name response cannot be delivered", (sample) =>
     Effect.gen(function* () {
-      const failedReply = reply("permission.reply", {
+      const failedReply = reply(sample.method, {
         status: 500,
         body: { _tag: "UnknownError", message: "reply failed" },
       });
-      const replyOut = out("permission.reply", {
-        sessionID: SESSION,
-        requestID: shellAsk.data.id,
-        decision: "once",
-      });
+      const replyOut = out(sample.method, sample.body);
       const { runtime, thread } = yield* resumed(
         [
           out("session.prompt", { sessionID: SESSION, text: "<any>" }),
           promptAccepted,
-          shellAskEvent,
+          sample.request,
           replyOut,
           failedReply,
           replyOut,
@@ -2094,13 +2125,16 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       const terminal = yield* terminalOf(runtime).pipe(Effect.forkScoped);
       yield* runtime.startTurn(turnInput(thread, bigPickle, "approval-required"));
       const request = yield* Fiber.join(requested);
-      yield* runtime.respondToRuntimeRequest({ requestId: request!.id, decision: "accept" });
+      const response = yield* runtime
+        .respondToRuntimeRequest({ requestId: request!.id, ...sample.response })
+        .pipe(Effect.result);
       const ended = yield* Fiber.join(terminal);
       assert.equal(ended?.status, "failed");
       assert.equal(
         ended?.status === "failed" ? ended.failure.message : undefined,
         "OpenCode is waiting on a request T3 Code couldn't answer.",
       );
+      assert.equal(response._tag, sample.outcome);
     }),
   );
 
