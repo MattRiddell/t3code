@@ -4,6 +4,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -140,19 +141,72 @@ const groupHasOthers = Effect.fn("PreviewBrowserHost.groupHasOthers")(function* 
   return false;
 });
 
+/** Where `nss-systemd` reads accounts and group memberships dropped in as files. */
+const USERDB_DIRECTORIES = ["/etc/userdb", "/run/userdb", "/run/host/userdb"];
+
+/** The sources a `nsswitch.conf` line names, without its `[STATUS=ACTION]` tokens. */
+const nameSources = (config: string, database: string) =>
+  (
+    config
+      .split("\n")
+      .map((line) => line.replace(/#.*$/, "").trim().split(":"))
+      .find((fields) => fields[0]?.trim() === database)
+      ?.slice(1)
+      .join(":")
+      .match(/\S+/g) ?? []
+  ).filter((source) => !source.startsWith("["));
+
+/**
+ * Whether the local lists name every account and group, which a host that also asks a directory
+ * server cannot promise. `systemd` may follow `files`: it adds accounts that exist only while
+ * their service runs, and more only through the drop-in directories.
+ */
+const localAccountsOnly = Effect.fn("PreviewBrowserHost.localAccountsOnly")(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const config = yield* fs.readFileString("/etc/nsswitch.conf").pipe(Effect.option);
+  if (Option.isNone(config)) return false;
+  for (const database of ["passwd", "group"]) {
+    const sources = nameSources(config.value, database);
+    if (
+      !sources.includes("files") ||
+      sources.some((source) => source !== "files" && source !== "systemd")
+    ) {
+      return false;
+    }
+  }
+  for (const directory of USERDB_DIRECTORIES) {
+    if (yield* fs.exists(directory).pipe(Effect.orElseSucceed(() => true))) return false;
+  }
+  return true;
+});
+
+/** The group the local account `uid` logs in with, which need not be the group of its files. */
+const primaryGroup = Effect.fn("PreviewBrowserHost.primaryGroup")(function* (uid: number) {
+  const fs = yield* FileSystem.FileSystem;
+  const passwd = yield* fs.readFileString("/etc/passwd").pipe(Effect.option);
+  if (Option.isNone(passwd)) return undefined;
+  for (const line of passwd.value.split("\n")) {
+    const [id, gid] = line.split(":").slice(2);
+    if (id === String(uid) && gid !== undefined && /^\d+$/.test(gid)) return Number(gid);
+  }
+  return undefined;
+});
+
 /** The one account that can replace `executable` or a directory on its way there. */
 const replacingAccount = Effect.fn("PreviewBrowserHost.replacingAccount")(function* (
   executable: string,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const owners = new Map<number, number>();
+  const owners = new Set<number>();
   const groups = new Set<number>();
   const seen = new Set<string>();
   const pending = [executable];
-  // A symlinked path and its target can each have their own owners.
+  // A symlink on the way there and its target can each have their own owners.
   while (pending.length > 0) {
     const current = pending.pop()!;
+    const entry = yield* fs.lstat(current).pipe(Effect.orElseSucceed(() => undefined));
+    if (entry === undefined) return "several" as const;
     const real = yield* fs.realPath(current).pipe(Effect.orElseSucceed(() => undefined));
     if (real === undefined) return "several" as const;
     if (!seen.has(real)) {
@@ -163,25 +217,51 @@ const replacingAccount = Effect.fn("PreviewBrowserHost.replacingAccount")(functi
       }
       const uid = info.uid.value;
       const gid = info.gid.value;
-      if (uid !== 0) owners.set(uid, owners.get(uid) ?? gid);
+      if (uid !== 0) owners.add(uid);
       // A sticky directory, such as /tmp, lets only an entry's owner replace it.
       const ownerOnly = info.type === "Directory" && (info.mode & 0o1000) !== 0;
       if (!ownerOnly && (info.mode & 0o002) !== 0) return "several" as const;
       // Who else writes through the group is checked once every owner is known.
       if (!ownerOnly && (info.mode & 0o020) !== 0) groups.add(gid);
     }
-    // Each symlink on the way there adds the owners of its own target's directories.
+    // A link points at a path of its own, whose directories also lead to the browser.
+    if (entry.type === "SymbolicLink") {
+      // Only its owner may re-point a link that sits in a sticky directory, such as /tmp.
+      if (Option.isNone(entry.uid)) return "several" as const;
+      if (entry.uid.value !== 0) owners.add(entry.uid.value);
+      const target = yield* fs.readLink(current).pipe(Effect.orElseSucceed(() => undefined));
+      if (target === undefined) return "several" as const;
+      const link = path.resolve(path.dirname(current), target);
+      if (!seen.has(link)) pending.push(link);
+    }
     for (const parent of new Set([path.dirname(current), path.dirname(real)])) {
       if (parent !== current) pending.push(parent);
     }
   }
-  const known = new Set([0, ...owners.keys()]);
+  const known = new Set([0, ...owners]);
+  // The local lists cannot show a member that a host keeps outside them.
+  if (groups.size > 0 && !(yield* localAccountsOnly())) return "several" as const;
   for (const gid of groups) {
     if ((yield* groupHasOthers(gid, known)) !== false) return "several" as const;
   }
-  const [account] = [...owners];
-  if (account === undefined) return "root" as const;
-  return owners.size > 1 ? ("several" as const) : { uid: account[0], gid: account[1] };
+  const [uid] = owners;
+  if (uid === undefined) return "root" as const;
+  if (owners.size > 1) return "several" as const;
+  const gid = yield* primaryGroup(uid);
+  // Root's group is a privilege of its own, so no probe runs with it.
+  return gid === undefined || gid === 0 ? ("several" as const) : { uid, gid };
+});
+
+/** A program's output together with its errors, and whether it exited cleanly. */
+const runProgram = Effect.fn("PreviewBrowserHost.runProgram")(function* (
+  command: string,
+  args: ReadonlyArray<string>,
+  env?: Record<string, string>,
+) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const handle = yield* spawner.spawn(ChildProcess.make(command, args, { stdin: "ignore", env }));
+  const output = yield* Stream.mkString(Stream.decodeText(handle.all));
+  return { output, succeeded: (yield* handle.exitCode) === 0 };
 });
 
 /**
@@ -190,14 +270,12 @@ const replacingAccount = Effect.fn("PreviewBrowserHost.replacingAccount")(functi
  * confirms the drop before the browser itself runs.
  */
 const libraryProbe = Effect.fn("PreviewBrowserHost.libraryProbe")(function* (executable: string) {
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const run = (command: string, args: ReadonlyArray<string>, env?: Record<string, string>) =>
-    spawner
-      .string(ChildProcess.make(command, args, { stdin: "ignore", env }), { includeStderr: true })
-      .pipe(
-        Effect.timeout("5 seconds"),
-        Effect.orElseSucceed(() => ""),
-      );
+    runProgram(command, args, env).pipe(
+      Effect.scoped,
+      Effect.timeout("5 seconds"),
+      Effect.orElseSucceed(() => ({ output: "", succeeded: false })),
+    );
   let asOwner: ReadonlyArray<string> | undefined;
   let env: Record<string, string> | undefined;
   if ((yield* HostProcess.UserId) === 0) {
@@ -207,17 +285,24 @@ const libraryProbe = Effect.fn("PreviewBrowserHost.libraryProbe")(function* (exe
       asOwner = [`--reuid=${account.uid}`, `--regid=${account.gid}`, "--clear-groups"];
       // A dropped probe inherits nothing of root's environment, which may carry credentials.
       env = { PATH: (yield* HostProcess.Environment).PATH ?? "/usr/bin:/bin" };
-      const id = yield* run(SETPRIV, [...asOwner, "--", "id", "-u"], env);
-      if (id.trim() !== String(account.uid)) return undefined;
+      // Root's group is a privilege of its own, so the drop must have applied both ids.
+      const id = yield* run(SETPRIV, [...asOwner, "--", "id"], env);
+      if (/\buid=(\d+)/.exec(id.output)?.[1] !== String(account.uid)) return undefined;
+      if (/\bgid=(\d+)/.exec(id.output)?.[1] !== String(account.gid)) return undefined;
     }
   }
   const probe = (args: ReadonlyArray<string>) =>
     asOwner === undefined
       ? run(args[0]!, args.slice(1))
       : run(SETPRIV, [...asOwner, "--", ...args], env);
-  const loaderError = LOADER_ERROR.exec(yield* probe([executable, "--version"]))?.[1];
-  if (loaderError === undefined) return [];
-  const listed = [...(yield* probe(["ldd", executable])).matchAll(MISSING_LIBRARY)].map(
+  const version = yield* probe([executable, "--version"]);
+  const loaderError = LOADER_ERROR.exec(version.output)?.[1];
+  if (loaderError === undefined) {
+    // A dropped probe that could not run the browser leaves the missing libraries unknown, so
+    // setup installs all of them.
+    return asOwner !== undefined && !version.succeeded ? undefined : [];
+  }
+  const listed = [...(yield* probe(["ldd", executable])).output.matchAll(MISSING_LIBRARY)].map(
     (match) => match[1]!,
   );
   return listed.length > 0 ? listed : [loaderError];

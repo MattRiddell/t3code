@@ -26,15 +26,17 @@ const LDD_IN_BARE_DEBIAN = `\tlinux-vdso.so.1 (0x00007ffd2d1f8000)
 const LOADER_ERROR =
   "chrome-headless-shell: error while loading shared libraries: libglib-2.0.so.0: cannot open shared object file: No such file or directory";
 
-const EXECUTABLE = "/home/me/.t3/tools/chrome-headless-shell/linux64/154/chrome-headless-shell";
+const CACHE = "/home/me/.t3/tools/chrome-headless-shell";
+const LINK = `${CACHE}/linux64`;
+const SERVICE_LINK = "/srv/t3/browser";
+const EXECUTABLE = `${LINK}/154/chrome-headless-shell`;
 const AS_ME = "setpriv --reuid=1000 --regid=1000 --clear-groups --";
+const ID_AS_ME = "uid=1000(me) gid=1000(me) groups=1000(me)\n";
 const MISSING = ["libglib-2.0.so.0", "libnss3.so", "libX11.so.6"];
 const PLAIN = [`${EXECUTABLE} --version`, `ldd ${EXECUTABLE}`];
-const DROPPED = [
-  `${AS_ME} id -u`,
-  `${AS_ME} ${EXECUTABLE} --version`,
-  `${AS_ME} ldd ${EXECUTABLE}`,
-];
+const DROPPED = [`${AS_ME} id`, `${AS_ME} ${EXECUTABLE} --version`, `${AS_ME} ldd ${EXECUTABLE}`];
+// What eniac names as the sources of its accounts.
+const LOCAL_SWITCH = "passwd: files systemd\ngroup: files systemd\n";
 
 type Owner = { readonly uid: number; readonly gid: number; readonly mode: number };
 const ROOT: Owner = { uid: 0, gid: 0, mode: 0o755 };
@@ -53,12 +55,18 @@ type Host = {
   readonly label: string;
   readonly owner: (path: string) => Owner;
   readonly accounts?: { readonly group: string; readonly passwd: string } | "unreadable";
+  readonly nsswitch?: string;
+  readonly userdb?: true;
+  /** Each link's target, as `readlink` prints it. */
+  readonly links?: Readonly<Record<string, string>>;
   readonly id?: string;
+  readonly version?: { readonly text: string; readonly exit: number };
   readonly commands: ReadonlyArray<string>;
 };
 
 const hostReporting = (output: {
   readonly version: string;
+  readonly versionExit?: number;
   readonly ldd: string;
   readonly id?: string;
 }) => {
@@ -74,14 +82,18 @@ const hostReporting = (output: {
       const [program] = name === "setpriv" ? args.slice(args.indexOf("--") + 1) : [name, ...args];
       const text =
         program === "id"
-          ? (output.id ?? "1000\n")
+          ? (output.id ?? ID_AS_ME)
           : program === "ldd"
             ? output.ldd
             : output.version;
+      // A loader error means the browser never started, which is exit 127.
+      const exit = ChildProcessSpawner.ExitCode(
+        output.versionExit ?? (text === LOADER_ERROR ? 127 : 0),
+      );
       return ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(1),
-        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-        exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
+        exitCode: Effect.succeed(exit),
+        exitStatus: Effect.succeed({ _tag: "Exited", code: exit }),
         isRunning: Effect.succeed(false),
         kill: () => Effect.void,
         unref: Effect.succeed(Effect.void),
@@ -102,11 +114,13 @@ const diagnose = (input: {
   output: string;
   ldd: string;
   version?: string;
+  versionExit?: number;
   uid?: number;
 }) => {
   const { spawner, commands } = hostReporting({
     ldd: input.ldd,
     version: input.version ?? LOADER_ERROR,
+    ...(input.versionExit === undefined ? {} : { versionExit: input.versionExit }),
   });
   return PreviewBrowserHost.diagnoseLaunchFailure({
     executable: EXECUTABLE,
@@ -121,23 +135,42 @@ const diagnose = (input: {
   );
 };
 
-/** Root on a host whose cache owners and local account lists the input states. */
+/** Root on a host whose cache owners, links and local account lists the input states. */
 const rootProbing = (input: Omit<Host, "label" | "commands">) => {
   const { spawner, commands } = hostReporting({
     ldd: LDD_IN_BARE_DEBIAN,
-    version: LOADER_ERROR,
+    version: input.version?.text ?? LOADER_ERROR,
+    versionExit: input.version?.exit ?? 127,
     ...(input.id === undefined ? {} : { id: input.id }),
   });
   const accounts = input.accounts ?? { group: "", passwd: "" };
+  const links = input.links ?? {};
+  // A link that names a directory moves everything below it.
+  const target = (path: string) => {
+    let real = path;
+    for (let hops = 0; hops < 8; hops++) {
+      const link = Object.keys(links).find((key) => real === key || real.startsWith(`${key}/`));
+      if (link === undefined) return real;
+      real = links[link]! + real.slice(link.length);
+    }
+    return real;
+  };
+  const info = (path: string, type: FileSystem.File.Type) =>
+    Effect.succeed({
+      type,
+      mode: input.owner(path).mode,
+      uid: Option.some(input.owner(path).uid),
+      gid: Option.some(input.owner(path).gid),
+    } as FileSystem.File.Info);
   const fileSystem = FileSystem.makeNoop({
-    realPath: (path) => Effect.succeed(path),
-    stat: (path) =>
-      Effect.succeed({
-        type: path === EXECUTABLE ? "File" : "Directory",
-        mode: input.owner(path).mode,
-        uid: Option.some(input.owner(path).uid),
-        gid: Option.some(input.owner(path).gid),
-      } as FileSystem.File.Info),
+    realPath: (path) => Effect.succeed(target(path)),
+    lstat: (path) => info(path, links[path] === undefined ? "Directory" : "SymbolicLink"),
+    stat: (path) => info(path, path.endsWith("/chrome-headless-shell") ? "File" : "Directory"),
+    readLink: (path) =>
+      links[path] === undefined
+        ? Effect.die(new Error(`not a link: ${path}`))
+        : Effect.succeed(links[path]),
+    exists: () => Effect.succeed(input.userdb === true),
     readFileString: (path) =>
       accounts === "unreadable"
         ? Effect.fail(
@@ -148,7 +181,13 @@ const rootProbing = (input: Omit<Host, "label" | "commands">) => {
               pathOrDescriptor: path,
             }),
           )
-        : Effect.succeed(path === "/etc/group" ? accounts.group : accounts.passwd),
+        : Effect.succeed(
+            path === "/etc/group"
+              ? accounts.group
+              : path === "/etc/nsswitch.conf"
+                ? (input.nsswitch ?? LOCAL_SWITCH)
+                : accounts.passwd,
+          ),
   });
   const run = <A, E>(
     effect: Effect.Effect<
@@ -210,11 +249,43 @@ describe("diagnoseLaunchFailure", () => {
       expect(commands).toEqual(PLAIN);
     }),
   );
+
+  it.effect("asks for no library when the browser exits without a loader diagnostic", () =>
+    Effect.gen(function* () {
+      const { error, commands } = yield* diagnose({
+        platform: "linux",
+        output: LOADER_ERROR,
+        ldd: LDD_IN_BARE_DEBIAN,
+        version: `bash: ${EXECUTABLE}: Permission denied\n`,
+        versionExit: 1,
+      });
+      expect(error).toBeUndefined();
+      expect(commands).toEqual([`${EXECUTABLE} --version`]);
+    }),
+  );
 });
 
 const oneReplacer: ReadonlyArray<Host> = [
   { label: "only root can replace the browser", owner: () => ROOT, commands: PLAIN },
-  { label: "the browser sits below its owner's home", owner: meBelowHome, commands: DROPPED },
+  {
+    label: "the browser sits below its owner's home",
+    owner: meBelowHome,
+    accounts: PRIVATE_GROUP,
+    commands: DROPPED,
+  },
+  {
+    label: "the browser's group is not the group its owner logs in with",
+    owner: (path) => (path === EXECUTABLE ? { ...ME, gid: 0 } : meBelowHome(path)),
+    accounts: PRIVATE_GROUP,
+    commands: DROPPED,
+  },
+  {
+    label: "a link on the way there belongs to the browser's owner",
+    owner: (path) => (path.startsWith("/srv/t3") ? ME : meBelowHome(path)),
+    accounts: PRIVATE_GROUP,
+    links: { [LINK]: SERVICE_LINK },
+    commands: DROPPED,
+  },
   {
     label: "a private group can write into the browser's directories",
     owner: meThroughGroup,
@@ -240,6 +311,13 @@ const noSingleReplacer: ReadonlyArray<Host> = [
     commands: [],
   },
   {
+    label: "a link on the way there belongs to another account",
+    owner: (path) => (path.startsWith("/srv/t3") ? OTHER : meBelowHome(path)),
+    accounts: PRIVATE_GROUP,
+    links: { [LINK]: SERVICE_LINK, [SERVICE_LINK]: "/opt/t3/chrome-headless-shell" },
+    commands: [],
+  },
+  {
     label: "another account's primary group can write there",
     owner: meThroughGroup,
     accounts: {
@@ -260,12 +338,68 @@ const noSingleReplacer: ReadonlyArray<Host> = [
     commands: [],
   },
   {
-    label: "the local account lists cannot be read",
+    label: "the local lists lack the account",
+    owner: meBelowHome,
+    accounts: { group: PRIVATE_GROUP.group, passwd: "root:x:0:0:root:/root:/bin/bash\n" },
+    commands: [],
+  },
+  {
+    label: "the account's primary group is root's",
+    owner: meBelowHome,
+    accounts: {
+      ...PRIVATE_GROUP,
+      passwd: PRIVATE_GROUP.passwd.replace("me:x:1000:1000:", "me:x:1000:0:"),
+    },
+    commands: [],
+  },
+  {
+    label: "the local lists cannot be read",
     owner: meThroughGroup,
     accounts: "unreadable",
     commands: [],
   },
-  { label: "setpriv kept root", owner: meBelowHome, id: "0\n", commands: [`${AS_ME} id -u`] },
+  {
+    label: "a directory server also names the accounts",
+    owner: meThroughGroup,
+    accounts: PRIVATE_GROUP,
+    nsswitch: "passwd: files ldap\ngroup: files ldap\n",
+    commands: [],
+  },
+  {
+    label: "the group list comes only from systemd",
+    owner: meThroughGroup,
+    accounts: PRIVATE_GROUP,
+    nsswitch: "passwd: files systemd\ngroup: systemd\n",
+    commands: [],
+  },
+  {
+    label: "systemd holds accounts dropped in as files",
+    owner: meThroughGroup,
+    accounts: PRIVATE_GROUP,
+    userdb: true,
+    commands: [],
+  },
+  {
+    label: "setpriv kept root",
+    owner: meBelowHome,
+    accounts: PRIVATE_GROUP,
+    id: "uid=0(root) gid=0(root) groups=0(root)\n",
+    commands: [`${AS_ME} id`],
+  },
+  {
+    label: "setpriv kept root's group",
+    owner: meBelowHome,
+    accounts: PRIVATE_GROUP,
+    id: "uid=1000(me) gid=0(root) groups=0(root)\n",
+    commands: [`${AS_ME} id`],
+  },
+  {
+    label: "the dropped probe could not run the browser",
+    owner: meBelowHome,
+    accounts: PRIVATE_GROUP,
+    version: { text: `setpriv: failed to execute '${EXECUTABLE}': Permission denied\n`, exit: 127 },
+    commands: [`${AS_ME} id`, `${AS_ME} ${EXECUTABLE} --version`],
+  },
 ];
 
 describe("probes run by root", () => {

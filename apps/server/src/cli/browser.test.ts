@@ -41,6 +41,7 @@ const runSetupAsRoot = (input: {
     [USERNS_RESTRICTION, input.missingAudioLibrary ? "0\n" : "1\n"],
     [BROWSER, ""],
     ["/usr/bin/apt-get", ""],
+    ["/etc/passwd", "root:x:0:0:root:/root:/bin/bash\nme:x:1000:1000::/home/me:/bin/bash\n"],
   ]);
   if (input.profile !== undefined) {
     files.set(PreviewBrowserHost.APPARMOR_PROFILE_PATH, input.profile);
@@ -50,6 +51,13 @@ const runSetupAsRoot = (input: {
     [`${BROWSER_ROOT}/linux64`, ["154"]],
   ]);
   const commands: Array<string> = [];
+  const info = (path: string) =>
+    Effect.succeed({
+      type: "Directory",
+      mode: 0o755,
+      uid: Option.some(path.startsWith("/home/me") ? 1000 : 0),
+      gid: Option.some(path.startsWith("/home/me") ? 1000 : 0),
+    } as FileSystem.File.Info);
   const fileSystem = FileSystem.makeNoop({
     exists: (path) => Effect.succeed(files.has(path)),
     readFileString: (path) => {
@@ -66,13 +74,8 @@ const runSetupAsRoot = (input: {
     },
     writeFileString: (path, content) => Effect.sync(() => void files.set(path, content)),
     realPath: (path) => Effect.succeed(path),
-    stat: (path) =>
-      Effect.succeed({
-        type: "Directory",
-        mode: 0o755,
-        uid: Option.some(path.startsWith("/home/me") ? 1000 : 0),
-        gid: Option.some(path.startsWith("/home/me") ? 1000 : 0),
-      } as FileSystem.File.Info),
+    lstat: info,
+    stat: info,
   });
   const spawner = ChildProcessSpawner.make((command) =>
     Effect.sync(() => {
@@ -82,7 +85,7 @@ const runSetupAsRoot = (input: {
       // Root's probe of the browser arrives through setpriv.
       const program = name === "setpriv" ? args[args.indexOf("--") + 1] : name;
       let output = "";
-      if (program === "id") output = "1000\n";
+      if (program === "id") output = "uid=1000(me) gid=1000(me) groups=1000(me)\n";
       if (name === "fc-match") output = "/usr/share/fonts/sans.ttf";
       if (program === BROWSER) {
         output = input.missingAudioLibrary
