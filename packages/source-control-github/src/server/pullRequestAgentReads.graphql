@@ -90,6 +90,11 @@ query PullRequestAgentRead(
           }
         }
       }
+      isInMergeQueue
+      mergeQueueEntry {
+        state
+        position
+      }
       viewerCanUpdate
       viewerDidAuthor
       viewerCanUpdateBranch

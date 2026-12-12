@@ -64,6 +64,7 @@ import * as EventSink from "./EventSink.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import * as BackgroundCompactionService from "./BackgroundCompactionService.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
@@ -186,7 +187,8 @@ function startWithMissingWorktree(
         }),
         Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({}),
         Layer.mock(EventSink.EventSinkV2)({ writeIfRunCurrent }),
-        IdAllocator.layer,
+        IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
+        BackgroundCompactionService.layer,
         Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
         FileSystem.layerNoop({
           exists: () => Effect.succeed(worktreeExists),
@@ -1425,7 +1427,7 @@ function makeLocalCommandHarness(input: {
                     } as never)
                   : Effect.die("A local command must not open a native session."),
   );
-  const holdForTurnStart = vi.fn(() => Effect.succeedSome({ release: Effect.void }));
+  const holdOpenForTurnStart = vi.fn(() => Effect.succeedSome({ release: Effect.void }));
   const startRootRun = vi.fn<
     (
       input: RunExecutionService.RunExecutionServiceV2StartRootRunInput,
@@ -1613,7 +1615,8 @@ function makeLocalCommandHarness(input: {
               return { committed: true, storedEvents: [] };
             }),
         }),
-        IdAllocator.layer,
+        IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
+        BackgroundCompactionService.layer,
         Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({
           allocate: () => Effect.sync(() => allocatedPositionCount++),
         }),
@@ -1679,7 +1682,8 @@ function makeLocalCommandHarness(input: {
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
           open,
-          holdForTurnStart,
+          holdOpenForTurnStart,
+          holdForTurnStart: (_input, effect) => effect,
           get: () =>
             Effect.succeed(
               input.previousTurn?.liveSession === false
@@ -1725,7 +1729,7 @@ function makeLocalCommandHarness(input: {
     markSetupPending,
     setupDone,
     open,
-    holdForTurnStart,
+    holdOpenForTurnStart,
     fallbackEnsureThread,
     writeIfRunCurrent,
     startRootRun,
@@ -2298,13 +2302,13 @@ effectIt.effect("releases its session hold once the provider turn ended", () =>
       previousTurn: { runStatus: "failed", turnStatus: "running" },
     });
     const release = vi.fn();
-    harness.holdForTurnStart.mockImplementation(() =>
+    harness.holdOpenForTurnStart.mockImplementation(() =>
       Effect.succeedSome({ release: Effect.sync(release) }),
     );
 
     yield* harness.start;
 
-    expect(harness.holdForTurnStart).toHaveBeenCalledOnce();
+    expect(harness.holdOpenForTurnStart).toHaveBeenCalledOnce();
     expect(release).toHaveBeenCalledOnce();
     expect(harness.startRootRun).toHaveBeenCalledOnce();
   }),
@@ -2317,7 +2321,7 @@ effectIt.effect("starts again on a session released while the turn started", () 
       previousTurn: { runStatus: "failed", turnStatus: "running" },
     });
     let released = false;
-    harness.holdForTurnStart.mockImplementation(() =>
+    harness.holdOpenForTurnStart.mockImplementation(() =>
       Effect.sync(() => {
         released = !released;
         return released ? Option.none() : Option.some({ release: Effect.void });
@@ -2327,7 +2331,7 @@ effectIt.effect("starts again on a session released while the turn started", () 
     yield* harness.start;
 
     expect(harness.open).toHaveBeenCalledTimes(2);
-    expect(harness.holdForTurnStart).toHaveBeenCalledTimes(2);
+    expect(harness.holdOpenForTurnStart).toHaveBeenCalledTimes(2);
     expect(harness.interruptTurn).toHaveBeenCalledOnce();
     expect(harness.startRootRun).toHaveBeenCalledOnce();
     expect(harness.projection().runs.at(-1)?.status).toBe("running");
@@ -2349,7 +2353,7 @@ effectIt.effect("starts again on a cut turn the restart after a released session
     harness.open.mockImplementation(() =>
       Effect.map(open(), (session) => ({ ...(session as object), nativeTurnKept }) as never),
     );
-    harness.holdForTurnStart.mockImplementationOnce(() => Effect.succeedNone);
+    harness.holdOpenForTurnStart.mockImplementationOnce(() => Effect.succeedNone);
 
     yield* harness.start;
 
@@ -2366,12 +2370,12 @@ effectIt.effect("fails the turn when its session is released twice while the tur
       text: "Continue",
       previousTurn: { runStatus: "failed", turnStatus: "running" },
     });
-    harness.holdForTurnStart.mockImplementation(() => Effect.succeedNone);
+    harness.holdOpenForTurnStart.mockImplementation(() => Effect.succeedNone);
 
     yield* harness.start;
 
     expect(harness.open).toHaveBeenCalledTimes(2);
-    expect(harness.holdForTurnStart).toHaveBeenCalledTimes(2);
+    expect(harness.holdOpenForTurnStart).toHaveBeenCalledTimes(2);
     expect(harness.startRootRun).not.toHaveBeenCalled();
     expect(harness.projection().runs.at(-1)).toMatchObject({ status: "failed" });
     expect(harness.projection().turnItems).toMatchObject([
