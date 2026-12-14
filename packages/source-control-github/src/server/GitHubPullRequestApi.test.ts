@@ -49,6 +49,22 @@ const unresolvedPullRef = {
   path: ["repository", "pullRequest", "baseRef", "compare"],
 };
 const pullRequestInput = { cwd: "/w", repository: "acme/web", host: "github.com", number: 7 };
+const mergeMethods = {
+  mergeCommitAllowed: true,
+  squashMergeAllowed: true,
+  rebaseMergeAllowed: true,
+};
+const pullRequestRule = (...allowedMergeMethods: string[]) => ({
+  type: "PULL_REQUEST",
+  parameters: { __typename: "PullRequestParameters", allowedMergeMethods },
+});
+const branchRules = (nodes: ReadonlyArray<unknown>) => ({
+  nodes,
+  pageInfo: { hasNextPage: false, endCursor: null },
+});
+const branchMergeRules = (rules: ReturnType<typeof branchRules>) => ({
+  data: { repository: { ...mergeMethods, ref: { rules, refUpdateRule: null } } },
+});
 const refusedReviewerResponse = () =>
   Effect.succeed(output(encodeJson({ ...coreResponse(), errors: [refusedReviewer] })));
 
@@ -272,6 +288,7 @@ function rows(
     } & Record<string, unknown>;
     return {
       ...rowDefaults,
+      id: `PR_${number}`,
       number,
       title: `Pull request ${number}`,
       url: `https://github.com/acme/web/pull/${number}`,
@@ -465,6 +482,7 @@ function searchOfCall(index: number): string | undefined {
 function searchItem(number: number, repository: string, updatedAt: string) {
   return {
     ...rowDefaults,
+    id: `PR_${number}`,
     number,
     title: `Pull request ${number}`,
     url: `https://github.com/${repository}/pull/${number}`,
@@ -980,6 +998,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
       readonly threadsCursor?: string | null;
       readonly errors?: ReadonlyArray<Record<string, unknown>>;
       readonly compare?: unknown;
+      readonly rules?: ReturnType<typeof branchRules>;
     } = {},
   ) => {
     const { pullRequest, ...repositoryFields } = coreResponse().data.repository;
@@ -993,7 +1012,11 @@ layer("GitHubPullRequestApi.layer", (it) => {
           ...repositoryFields,
           detail: {
             ...pullRequest,
-            ...(options.compare === undefined ? {} : { baseRef: { compare: options.compare } }),
+            baseRef: {
+              ...pullRequest.baseRef,
+              ...(options.compare === undefined ? {} : { compare: options.compare }),
+              ...(options.rules === undefined ? {} : { rules: options.rules }),
+            },
           },
           activity: {
             author: null,
@@ -1064,6 +1087,40 @@ layer("GitHubPullRequestApi.layer", (it) => {
       expect(read.threads.success.comments.map((comment) => comment.id)).toEqual(["c1"]);
       expect(read.threads.success.truncated).toBe(false);
     }),
+  );
+
+  it.effect(
+    "honors cloud branch rules in the combined read without querying them on Enterprise",
+    () =>
+      Effect.gen(function* () {
+        const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+        mockedExecute.mockReturnValueOnce(
+          Effect.succeed(output(agentAnswer({ rules: branchRules([pullRequestRule("REBASE")]) }))),
+        );
+        mockedExecute.mockReturnValueOnce(Effect.succeed(output(agentAnswer())));
+        const cloud = yield* cli.getPullRequestAgentRead(pullRequestInput);
+        const enterprise = yield* cli.getPullRequestAgentRead({
+          ...pullRequestInput,
+          host: "ghe.example.com",
+        });
+        expect(cloud.detail.viewerAccess.mergeCapabilities).toEqual({
+          merge: false,
+          squash: false,
+          rebase: true,
+        });
+        expect(enterprise.detail.viewerAccess.mergeCapabilities.merge).toBe(true);
+        expect(operationNames()).toEqual([
+          "PullRequestAgentRead",
+          "PullRequestAgentReadEnterprise",
+        ]);
+        const queries = mockedExecute.mock.calls.flatMap(([call]) =>
+          call.kind === "graphql" ? [call.query] : [],
+        );
+        expect(queries[0]).toMatch(/\brules\b/);
+        expect(queries[1]).not.toMatch(
+          /\b(?:stack|rules|refUpdateRule|RepositoryRuleConnection)\b/,
+        );
+      }),
   );
 
   it.effect("keeps one document when the pull request has no pull ref to compare", () =>
@@ -1205,7 +1262,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
       );
 
       expect(error._tag).toBe(tag);
-      expect(operationNames()).toEqual(["PullRequestAgentRead"]);
+      expect(operationNames()).toEqual(["PullRequestAgentReadEnterprise"]);
     }),
   );
 
@@ -1463,6 +1520,34 @@ layer("GitHubPullRequestApi.layer", (it) => {
         assert.strictEqual(documents, 1);
       },
     ),
+  );
+
+  it.effect("keeps other merge verdicts when a node is inaccessible", () =>
+    Effect.gen(function* () {
+      const node = {
+        __typename: "PullRequest",
+        id: "PR_1",
+        state: "OPEN",
+        mergeable: "CONFLICTING",
+        updatedAt: "2026-07-02T00:00:00Z",
+        headRefName: "feature",
+        baseRefName: "main",
+      };
+      mockedExecute.mockReturnValueOnce(
+        Effect.succeed(
+          output(
+            encodeJson({
+              data: { nodes: [node, null] },
+              errors: [{ type: "NOT_FOUND", message: "Missing pull request", path: ["nodes", 1] }],
+            }),
+          ),
+        ),
+      );
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      expect(
+        yield* cli.listMergeability({ cwd: "/w", host: "github.com", ids: ["PR_1", "PR_2"] }),
+      ).toEqual([node]);
+    }),
   );
 
   // Enterprise Server validates a whole document before `@include` and has no stack fields.
@@ -2164,6 +2249,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
   ) => ({
     data: {
       repository: {
+        ...mergeMethods,
         autoMergeAllowed,
         pullRequest: {
           id: "PR_7",
@@ -2171,6 +2257,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
           isMergeQueueEnabled: false,
           isInMergeQueue: false,
           mergeStateStatus: "BLOCKED",
+          baseRefName: "main",
           baseRef: { compare: { behindBy: 2 } },
           ...pullRequest,
         },
@@ -2184,6 +2271,66 @@ layer("GitHubPullRequestApi.layer", (it) => {
       },
     },
   });
+
+  it.effect("omits cloud branch fields from GitHub Enterprise detail and write queries", () =>
+    Effect.gen(function* () {
+      route(
+        ["query PullRequestCoreEnterprise", coreResponse()],
+        ["query PullRequestActionStateEnterprise", actionState()],
+      );
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const enterprise = { ...pullRequestInput, host: "ghe.example.com" };
+      yield* cli.getPullRequestDetail(enterprise);
+      yield* cli.runPullRequestAction({ ...enterprise, action: "merge", mergeMethod: "rebase" });
+      const queries = mockedExecute.mock.calls.flatMap(([call]) =>
+        call.kind === "graphql" ? [call.query] : [],
+      );
+      expect(queries.slice(0, 2)).toEqual([
+        expect.stringContaining("query PullRequestCoreEnterprise("),
+        expect.stringContaining("query PullRequestActionStateEnterprise("),
+      ]);
+      for (const query of queries.slice(0, 2)) {
+        expect(query).not.toMatch(/\b(?:stack|rules|refUpdateRule|RepositoryRuleConnection)\b/);
+      }
+      expect(variablesOf("mergePullRequest(")).toEqual([
+        { input: { pullRequestId: "PR_7", mergeMethod: "REBASE" } },
+      ]);
+    }),
+  );
+
+  it.effect.each(["merge", "enable-auto-merge"] as const)(
+    "uses the base branch's allowed method for %s",
+    (action) =>
+      Effect.gen(function* () {
+        route([
+          "query PullRequestActionState",
+          actionState({
+            baseRef: { compare: null, rules: branchRules([pullRequestRule("SQUASH")]) },
+          }),
+        ]);
+        const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+        const refused = yield* Effect.flip(
+          cli.runPullRequestAction({ ...pullRequestInput, action, mergeMethod: "merge" }),
+        );
+        expect(refused).toMatchObject({
+          _tag: "GitHubMergeMethodUnavailableError",
+          branch: "main",
+          allowed: ["squash"],
+        });
+        expect(variablesOf("mergePullRequest(")).toEqual([]);
+        expect(variablesOf("enablePullRequestAutoMerge(")).toEqual([]);
+        yield* cli.runPullRequestAction({
+          ...pullRequestInput,
+          action,
+          expectedHeadSha: "reviewed",
+        });
+        expect(
+          variablesOf(action === "merge" ? "mergePullRequest(" : "enablePullRequestAutoMerge("),
+        ).toEqual([
+          { input: { pullRequestId: "PR_7", mergeMethod: "SQUASH", expectedHeadOid: "reviewed" } },
+        ]);
+      }),
+  );
 
   it.effect.each([
     { queued: false, field: "mergePullRequest", state: "MERGED", autoMergeRequest: null },
@@ -2470,20 +2617,21 @@ layer("GitHubPullRequestApi.layer", (it) => {
             },
           ],
         ],
+        ["PullRequestBaseMergeRules", branchMergeRules(branchRules([pullRequestRule("SQUASH")]))],
+        ["merge-async", { status: "merged", details: {} }],
         ["PullRequestNodeId", { data: { repository: { pullRequest: { id: "PR_7" } } } }],
       );
       const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
       const target = { cwd: "/w", repository: "acme/web", host: "github.com", number: 7 };
-      yield* cli.runPullRequestAction({
+      const stackTarget = {
         ...target,
-        action: "enable-auto-merge",
-        mergeMethod: "squash",
         stackNumber: 3,
         expectedStackHeads: [
           { number: 6, headSha: "aaa" },
           { number: 7, headSha: "bbb" },
         ],
-      });
+      };
+      yield* cli.runPullRequestAction({ ...stackTarget, action: "enable-auto-merge" });
       yield* cli.runPullRequestAction({ ...target, action: "disable-auto-merge", stackNumber: 3 });
       expect(variablesOf("enablePullRequestAutoMerge(")).toEqual([
         {
@@ -2497,6 +2645,14 @@ layer("GitHubPullRequestApi.layer", (it) => {
       ]);
       expect(variablesOf("DisableStackAutoMerge")).toEqual([{ pullRequestId: "PR_7" }]);
       expect(restCallsTo("merge-async")).toEqual([]);
+      yield* cli.runPullRequestAction({ ...stackTarget, action: "merge" });
+      expect(restCallsTo("merge-async")[0]?.body).toMatchObject({
+        merge_method: "squash",
+        sha: "bbb",
+      });
+      expect(variablesOf("PullRequestBaseMergeRules").map((variables) => variables["ref"])).toEqual(
+        ["refs/heads/main", "refs/heads/main"],
+      );
     }),
   );
 
@@ -3247,6 +3403,67 @@ layer("GitHubPullRequestApi.layer", (it) => {
       ]);
       expect(detail.checks).toHaveLength(2);
       expect(detail.checksState).toBe("failing");
+    }),
+  );
+
+  it.effect("intersects merge methods from all rules on the PR's base branch", () =>
+    Effect.gen(function* () {
+      const response = coreResponse({
+        baseRef: {
+          compare: null,
+          rules: {
+            nodes: [pullRequestRule("MERGE", "SQUASH")],
+            pageInfo: { hasNextPage: true, endCursor: "next" },
+          },
+        },
+      });
+      response.data.repository.squashMergeAllowed = true;
+      mockedExecute.mockReturnValueOnce(Effect.succeed(output(encodeJson(response))));
+      mockedExecute.mockReturnValueOnce(
+        Effect.succeed(
+          output(encodeJson(branchMergeRules(branchRules([pullRequestRule("SQUASH", "REBASE")])))),
+        ),
+      );
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const detail = yield* cli.getPullRequestDetail(pullRequestInput);
+      expect(variablesOf("PullRequestCore")[0]?.["branchRules"]).toBe(true);
+      expect(variablesOf("PullRequestBaseMergeRules")[0]).toMatchObject({
+        ref: `refs/heads/${detail.baseBranch}`,
+        after: "next",
+      });
+      expect(detail.viewerAccess.mergeCapabilities).toEqual({
+        merge: false,
+        squash: true,
+        rebase: false,
+      });
+    }),
+  );
+
+  it.effect("reads the stack trunk rules for an upper layer", () =>
+    Effect.gen(function* () {
+      route(
+        [
+          "PullRequestCore",
+          coreResponse({
+            baseRefName: "lower-layer",
+            stack: { baseRefName: "release" },
+            baseRef: { compare: null, rules: branchRules([pullRequestRule("MERGE")]) },
+          }),
+        ],
+        [
+          "PullRequestBaseMergeRules",
+          branchMergeRules(branchRules([{ type: "REQUIRED_LINEAR_HISTORY", parameters: null }])),
+        ],
+      );
+      const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const detail = yield* cli.getPullRequestDetail(pullRequestInput);
+      expect(detail.baseBranch).toBe("lower-layer");
+      expect(variablesOf("PullRequestBaseMergeRules")[0]?.["ref"]).toBe("refs/heads/release");
+      expect(detail.viewerAccess.mergeCapabilities).toEqual({
+        merge: false,
+        squash: true,
+        rebase: true,
+      });
     }),
   );
 

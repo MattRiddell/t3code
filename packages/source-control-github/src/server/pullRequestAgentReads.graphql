@@ -18,311 +18,345 @@ query PullRequestAgentRead(
     login
   }
   repository(owner: $owner, name: $name) {
-    mergeCommitAllowed
-    squashMergeAllowed
-    rebaseMergeAllowed
-    autoMergeAllowed
-    viewerPermission
+    ...AgentReadFields
     detail: pullRequest(number: $number) {
-      number
-      title
-      url
-      body
-      state
-      isDraft
-      mergeable
-      mergeStateStatus
-      reviewDecision
-      additions
-      deletions
-      changedFiles
-      createdAt
-      updatedAt
-      mergedAt
-      mergeCommit {
-        oid
+      stack @include(if: $mergeQueue) {
+        baseRefName
       }
-      mergedBy {
-        login
-        avatarUrl
-        ... on User {
-          name
-        }
-      }
-      closedAt
-      headRefName
-      baseRefName
-      headRefOid
-      isCrossRepository
-      maintainerCanModify
-      headRepositoryOwner {
-        login
-      }
-      # The source branch's own repository and ref, which is what deleting the branch needs: write
-      # there, and a branch still to delete.
-      headRepository {
-        nameWithOwner
-        viewerPermission
-      }
-      headRef {
-        id
-      }
-      author {
-        login
-        avatarUrl
-        ... on User {
-          id
-          name
-        }
-      }
-      autoMergeRequest {
-        mergeMethod
-      }
-      # Merge queue checks run on a commit of the queue's own, so a pull request the queue drops
-      # can keep a green head. Only this event says it left without merging.
-      mergeQueueRemovals: timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT])
-        @include(if: $mergeQueue) {
-        nodes {
-          ... on RemovedFromMergeQueueEvent {
-            id
-            createdAt
-            reason
-          }
-        }
-      }
-      isInMergeQueue
-      mergeQueueEntry {
-        state
-        position
-      }
-      viewerCanUpdate
-      viewerDidAuthor
-      viewerCanUpdateBranch
       baseRef {
-        compare(headRef: $headRef) {
-          behindBy
+        rules(first: 100) @include(if: $mergeQueue) {
+          ...PullRequestMergeRules
         }
-      }
-      reviewRequests(first: $detailReviewers) {
-        nodes {
-          requestedReviewer {
-            ... on User {
-              login
-              name
-            }
-            ... on Bot {
-              login
-            }
-            # A team's name and avatar are nullable differently from a person's, so they travel
-            # under their own aliases. `combinedSlug` is the `org/slug` a reviewer row shows.
-            ... on Team {
-              slug
-              combinedSlug
-              teamName: name
-              teamAvatarUrl: avatarUrl
-            }
-          }
-        }
-      }
-      labels(first: 100) {
-        nodes {
-          name
-          color
-          description
-        }
-      }
-      commits(last: 1) {
-        nodes {
-          commit {
-            statusCheckRollup {
-              contexts(first: 100) {
-                nodes {
-                  ...CheckContext
-                }
-                pageInfo {
-                  hasNextPage
-                  endCursor
-                }
-              }
-            }
-          }
-        }
+        ...PullRequestLinearHistory @include(if: $mergeQueue)
       }
     }
-    activity: pullRequest(number: $number) {
-      author {
-        login
-        avatarUrl
-        ... on User {
-          name
-        }
+  }
+}
+
+# Enterprise validates fields even when skipped. Keep cloud-only branch rules out of its document.
+query PullRequestAgentReadEnterprise(
+  $owner: String!
+  $name: String!
+  $number: Int!
+  $headRef: String!
+  $required: Boolean!
+  $detailReviewers: Int!
+  $threadReviewers: Int!
+  $mergeQueue: Boolean!
+) {
+  viewer {
+    login
+  }
+  repository(owner: $owner, name: $name) {
+    ...AgentReadFields
+  }
+}
+
+fragment AgentReadFields on Repository {
+  mergeCommitAllowed
+  squashMergeAllowed
+  rebaseMergeAllowed
+  autoMergeAllowed
+  viewerPermission
+  detail: pullRequest(number: $number) {
+    number
+    title
+    url
+    body
+    state
+    isDraft
+    mergeable
+    mergeStateStatus
+    reviewDecision
+    additions
+    deletions
+    changedFiles
+    createdAt
+    updatedAt
+    mergedAt
+    mergeCommit {
+      oid
+    }
+    mergedBy {
+      login
+      avatarUrl
+      ... on User {
+        name
       }
-      commits(last: 100) {
-        nodes {
-          commit {
-            id
-            oid
-            messageHeadline
-            committedDate
-            parents(first: 1) {
-              totalCount
-            }
-            authors(first: 10) {
-              nodes {
-                name
-                email
-                user {
-                  login
-                }
-              }
-            }
-          }
-        }
+    }
+    closedAt
+    headRefName
+    baseRefName
+    headRefOid
+    isCrossRepository
+    maintainerCanModify
+    headRepositoryOwner {
+      login
+    }
+    # The source branch's own repository and ref, which is what deleting the branch needs: write
+    # there, and a branch still to delete.
+    headRepository {
+      nameWithOwner
+      viewerPermission
+    }
+    headRef {
+      id
+    }
+    author {
+      login
+      avatarUrl
+      ... on User {
+        id
+        name
       }
-      comments(first: 100) {
-        pageInfo {
-          hasNextPage
-          endCursor
-        }
-        nodes {
+    }
+    autoMergeRequest {
+      mergeMethod
+    }
+    # Merge queue checks run on a commit of the queue's own, so a pull request the queue drops
+    # can keep a green head. Only this event says it left without merging.
+    mergeQueueRemovals: timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT])
+      @include(if: $mergeQueue) {
+      nodes {
+        ... on RemovedFromMergeQueueEvent {
           id
-          body
           createdAt
-          lastEditedAt
-          url
-          isMinimized
-          author {
+          reason
+        }
+      }
+    }
+    isInMergeQueue
+    mergeQueueEntry {
+      state
+      position
+    }
+    viewerCanUpdate
+    viewerDidAuthor
+    viewerCanUpdateBranch
+    baseRef {
+      compare(headRef: $headRef) {
+        behindBy
+      }
+    }
+    reviewRequests(first: $detailReviewers) {
+      nodes {
+        requestedReviewer {
+          ... on User {
             login
-            avatarUrl
-            ... on User {
-              name
-            }
+            name
+          }
+          ... on Bot {
+            login
+          }
+          # A team's name and avatar are nullable differently from a person's, so they travel
+          # under their own aliases. `combinedSlug` is the `org/slug` a reviewer row shows.
+          ... on Team {
+            slug
+            combinedSlug
+            teamName: name
+            teamAvatarUrl: avatarUrl
           }
         }
       }
-      reviews(first: 100) {
-        pageInfo {
-          hasNextPage
-          endCursor
-        }
-        nodes {
-          id
-          body
-          state
-          submittedAt
-          lastEditedAt
-          url
-          isMinimized
-          author {
-            login
-            avatarUrl
-            ... on User {
-              name
+    }
+    labels(first: 100) {
+      nodes {
+        name
+        color
+        description
+      }
+    }
+    commits(last: 1) {
+      nodes {
+        commit {
+          statusCheckRollup {
+            contexts(first: 100) {
+              nodes {
+                ...CheckContext
+              }
+              pageInfo {
+                hasNextPage
+                endCursor
+              }
             }
           }
         }
       }
     }
-    threads: pullRequest(number: $number) {
-      reviewThreads(first: 100) {
-        ...ReviewThreadPage
+  }
+  activity: pullRequest(number: $number) {
+    author {
+      login
+      avatarUrl
+      ... on User {
+        name
       }
-      viewerCanUpdate
-      viewerDidAuthor
-      author {
-        __typename
-        login
-        avatarUrl
-      }
-      ...Reactions
-      comments(first: 100) {
-        nodes {
+    }
+    commits(last: 100) {
+      nodes {
+        commit {
           id
-          lastEditedAt
-          author {
-            __typename
+          oid
+          messageHeadline
+          committedDate
+          parents(first: 1) {
+            totalCount
+          }
+          authors(first: 10) {
+            nodes {
+              name
+              email
+              user {
+                login
+              }
+            }
+          }
+        }
+      }
+    }
+    comments(first: 100) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        id
+        body
+        createdAt
+        lastEditedAt
+        url
+        isMinimized
+        author {
+          login
+          avatarUrl
+          ... on User {
+            name
+          }
+        }
+      }
+    }
+    reviews(first: 100) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        id
+        body
+        state
+        submittedAt
+        lastEditedAt
+        url
+        isMinimized
+        author {
+          login
+          avatarUrl
+          ... on User {
+            name
+          }
+        }
+      }
+    }
+  }
+  threads: pullRequest(number: $number) {
+    reviewThreads(first: 100) {
+      ...ReviewThreadPage
+    }
+    viewerCanUpdate
+    viewerDidAuthor
+    author {
+      __typename
+      login
+      avatarUrl
+    }
+    ...Reactions
+    comments(first: 100) {
+      nodes {
+        id
+        lastEditedAt
+        author {
+          __typename
+          login
+          avatarUrl
+        }
+        ...Reactions
+      }
+    }
+    # For their reactions and edit times: the words and the verdict arrive with the activity read.
+    reviews(first: 100) {
+      nodes {
+        id
+        lastEditedAt
+        author {
+          __typename
+          login
+          avatarUrl
+        }
+        ...Reactions
+      }
+    }
+    reviewRequests(first: $threadReviewers) {
+      nodes {
+        # Null for nobody. A team goes by its `org/slug`; a mannequin answers with neither and
+        # names nobody to show. A team's name and avatar are aliased apart from a person's,
+        # since their nullability differs.
+        requestedReviewer {
+          ... on User {
+            login
+            name
+            avatarUrl
+          }
+          ... on Bot {
             login
             avatarUrl
           }
-          ...Reactions
-        }
-      }
-      # For their reactions and edit times: the words and the verdict arrive with the activity read.
-      reviews(first: 100) {
-        nodes {
-          id
-          lastEditedAt
-          author {
-            __typename
-            login
-            avatarUrl
+          ... on Team {
+            combinedSlug
+            teamName: name
+            teamAvatarUrl: avatarUrl
           }
-          ...Reactions
         }
       }
-      reviewRequests(first: $threadReviewers) {
-        nodes {
-          # Null for nobody. A team goes by its `org/slug`; a mannequin answers with neither and
-          # names nobody to show. A team's name and avatar are aliased apart from a person's,
-          # since their nullability differs.
-          requestedReviewer {
-            ... on User {
-              login
+    }
+    latestReviews(first: 50) {
+      nodes {
+        state
+        isMinimized
+        author {
+          __typename
+          login
+          avatarUrl
+        }
+      }
+    }
+    reviewDismissals: timelineItems(itemTypes: [REVIEW_DISMISSED_EVENT], first: 100) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        ... on ReviewDismissedEvent {
+          dismissalMessage
+          review {
+            id
+          }
+        }
+      }
+    }
+    # `last` rather than `first`: a pull request with more than a hundred commits keeps the
+    # newest ones, which is what a reader scoping a diff wants.
+    commits(last: 100) {
+      nodes {
+        commit {
+          oid
+          messageHeadline
+          committedDate
+          authors(first: 3) {
+            nodes {
               name
               avatarUrl
-            }
-            ... on Bot {
-              login
-              avatarUrl
-            }
-            ... on Team {
-              combinedSlug
-              teamName: name
-              teamAvatarUrl: avatarUrl
-            }
-          }
-        }
-      }
-      latestReviews(first: 50) {
-        nodes {
-          state
-          isMinimized
-          author {
-            __typename
-            login
-            avatarUrl
-          }
-        }
-      }
-      reviewDismissals: timelineItems(itemTypes: [REVIEW_DISMISSED_EVENT], first: 100) {
-        pageInfo {
-          hasNextPage
-          endCursor
-        }
-        nodes {
-          ... on ReviewDismissedEvent {
-            dismissalMessage
-            review {
-              id
-            }
-          }
-        }
-      }
-      # `last` rather than `first`: a pull request with more than a hundred commits keeps the
-      # newest ones, which is what a reader scoping a diff wants.
-      commits(last: 100) {
-        nodes {
-          commit {
-            oid
-            messageHeadline
-            committedDate
-            authors(first: 3) {
-              nodes {
-                name
-                avatarUrl
-                user {
-                  login
-                }
+              user {
+                login
               }
             }
           }
