@@ -587,6 +587,9 @@ export const make = Effect.gen(function* () {
       Cause.hasInterruptsOnly(cause) ? Effect.failCause(cause) : Effect.logWarning(message, fields);
 
   const sweep = Effect.fn("PullRequestSyncReactor.sweep")(function* (scope: SweepScope) {
+    // A poll consumes the first reads deferred before its snapshot and those its snapshot holds;
+    // a link added while the snapshot is read waits for the next poll.
+    const deferredFirstReads = scope === "poll" ? [...firstReads] : [];
     const threads = yield* projections.getThreadsWithPullRequests();
     const now = yield* DateTime.now;
     const nowMs = DateTime.toEpochMillis(now);
@@ -614,7 +617,12 @@ export const make = Effect.gen(function* () {
       if (failed !== undefined) failedReads.set(key, { ...failed, retryAtMs: nowMs });
     }
     pendingRequests.clear();
-    if (polling) firstReads.clear();
+    if (polling) {
+      for (const prKey of deferredFirstReads) firstReads.delete(prKey);
+      for (const entries of groups.values()) {
+        firstReads.delete(threadPullRequestKeyOf(entries[0]!.link));
+      }
+    }
 
     for (const key of lastSyncedAt.keys()) if (!groups.has(key)) lastSyncedAt.delete(key);
     for (const key of retryStacks) if (!groups.has(key)) retryStacks.delete(key);

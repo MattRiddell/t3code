@@ -179,6 +179,8 @@ interface HarnessOptions {
     input: PullRequestRef,
   ) => Effect.Effect<PullRequestStack | null, PullRequestOperationError>;
   readonly onSync?: (command: SyncCommand) => Effect.Effect<unknown>;
+  // Runs after a thread read has taken its snapshot, before the reactor sees it.
+  readonly afterSnapshot?: (threadId: ThreadId | undefined) => Effect.Effect<void>;
 }
 
 const makeHarness = Effect.fn("makePullRequestSyncHarness")(function* (options: HarnessOptions) {
@@ -247,6 +249,7 @@ const makeHarness = Effect.fn("makePullRequestSyncHarness")(function* (options: 
       getThreadsWithPullRequests: (threadId) =>
         Queue.offer(snapshotReads, undefined).pipe(
           Effect.andThen(Ref.get(snapshots)),
+          Effect.tap(() => options.afterSnapshot?.(threadId) ?? Effect.void),
           Effect.map((snapshot) =>
             snapshot.threads
               .filter(
@@ -1268,6 +1271,63 @@ describe("PullRequestSyncReactor", () => {
           yield* Ref.set(fixture.summaryCalls, []);
 
           // MUST-SAY-NO: the poll that was reading took no note of it, nor does the retry sweep.
+          yield* sweepAgain(fixture, reactor);
+          assert.deepStrictEqual(yield* Ref.get(fixture.summaryCalls), []);
+
+          yield* sweepAgain(fixture, reactor);
+          assert.deepStrictEqual(
+            (yield* Ref.get(fixture.summaryCalls))
+              .map((call) => call.number)
+              .filter((number) => number === 42),
+            [42],
+          );
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
+  it.effect("keeps a link added after the poll's snapshot for the next poll", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(TICK_START_MS);
+        const gate = yield* Ref.make<Deferred.Deferred<void> | null>(null);
+        const snapshotTaken = yield* Deferred.make<void>();
+        const fixture = yield* makeHarness({
+          snapshot: firstReadSnapshot([]),
+          afterSnapshot: (threadId) =>
+            Effect.gen(function* () {
+              const wait = yield* Ref.get(gate);
+              if (wait === null || threadId !== undefined) return;
+              yield* Ref.set(gate, null);
+              yield* Deferred.succeed(snapshotTaken, undefined);
+              yield* Deferred.await(wait);
+            }),
+        });
+
+        yield* Effect.gen(function* () {
+          const reactor = yield* startAndSweep(fixture);
+          yield* sweepAgain(fixture, reactor);
+          const release = yield* Deferred.make<void>();
+          // The poll's snapshot holds no pull request 42; the link arrives before the poll reads.
+          yield* Ref.set(gate, release);
+          yield* TestClock.adjust(HALF_TICK);
+          yield* Deferred.await(snapshotTaken);
+          const link = makeLink(42);
+          yield* Ref.set(fixture.snapshots, firstReadSnapshot([link]));
+          yield* Queue.offerAll(fixture.domainEvents, [
+            linkUpdated(FIRST_READ_THREAD, link),
+            commandRan(MERGING_THREAD, "gh pr merge 7", undefined, "merge"),
+          ]);
+          // The poll's read, then the merge command's thread read, which marks the link handled.
+          yield* Queue.take(fixture.snapshotReads);
+          yield* Queue.take(fixture.snapshotReads);
+          yield* Deferred.succeed(release, undefined);
+          // The merge's requested sweep after the poll.
+          yield* Queue.take(fixture.snapshotReads);
+          yield* reactor.drain;
+          yield* Ref.set(fixture.summaryCalls, []);
+
+          // MUST-SAY-NO: the retry sweep does not read pull request 42 in a document of its own.
           yield* sweepAgain(fixture, reactor);
           assert.deepStrictEqual(yield* Ref.get(fixture.summaryCalls), []);
 
