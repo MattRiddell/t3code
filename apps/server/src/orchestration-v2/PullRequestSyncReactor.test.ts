@@ -461,6 +461,35 @@ const linksFrom = Effect.fn("linksFrom")(function* (
   return yield* Ref.get(fixture.linkCommands);
 });
 
+const FIRST_READ_THREAD = ThreadId.make("first-read");
+const SETTLED_THREAD = ThreadId.make("settled");
+
+/** Open pull requests 7 (the merging thread's) and 8, plus the new links under test. */
+const firstReadSnapshot = (
+  links: ReadonlyArray<ThreadPullRequestLink>,
+  settledLinks: ReadonlyArray<ThreadPullRequestLink> = [],
+) =>
+  makeSnapshot([
+    makeThread(MERGING_THREAD, { pullRequests: [makeLink(7, { state: "open" })] }),
+    makeThread("busy", { pullRequests: [makeLink(8, { state: "open" })] }),
+    makeThread(FIRST_READ_THREAD, { pullRequests: [...links] }),
+    makeThread(SETTLED_THREAD, {
+      settledOverride: "settled",
+      settledAt: "2026-08-21T00:00:00.000Z",
+      pullRequests: [...settledLinks],
+    }),
+  ]);
+
+function linkUpdated(threadId: ThreadId, link: ThreadPullRequestLink): OrchestrationV2DomainEvent {
+  return {
+    type: "thread.pull-request-link-updated",
+    id: EventId.make(`event:${threadId}:link:${link.number}`),
+    threadId,
+    occurredAt: DateTime.makeUnsafe(NOW),
+    payload: link,
+  };
+}
+
 const mergingSnapshot = () =>
   makeSnapshot([makeThread(MERGING_THREAD, { pullRequests: [makeLink(7, { state: "open" })] })]);
 
@@ -1060,6 +1089,194 @@ describe("PullRequestSyncReactor", () => {
           assert.deepStrictEqual(
             (yield* Ref.get(fixture.summaryCalls)).map((call) => call.number),
             [7, 7, 7],
+          );
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
+  // Each new link read at once cost a summary document of its own, most of a day's summary reads.
+  it.effect(
+    "reads a new link's first snapshot in the next poll's document, not one of its own",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(TICK_START_MS);
+          const polled = yield* Ref.make<ReadonlyArray<readonly [number, boolean]>>([]);
+          const invalidated = yield* Ref.make<ReadonlyArray<number>>([]);
+          const fixture = yield* makeHarness({
+            snapshot: firstReadSnapshot([]),
+            summary: (input) =>
+              Effect.gen(function* () {
+                const scheduledPoll = yield* SourceControlRateLimit.ScheduledPoll;
+                yield* Ref.update(polled, (reads) => [
+                  ...reads,
+                  [input.number, scheduledPoll] as const,
+                ]);
+                return makeSummary(input);
+              }),
+            invalidate: ({ reference }) =>
+              Ref.update(invalidated, (numbers) => [...numbers, reference?.number ?? -1]),
+          });
+
+          yield* Effect.gen(function* () {
+            const reactor = yield* startAndSweep(fixture);
+            yield* Ref.set(polled, []);
+            const links = [makeLink(42), makeLink(43)];
+            yield* Ref.set(fixture.snapshots, firstReadSnapshot([links[0]!], [links[1]!]));
+
+            // MUST-SAY-NO: neither the link update nor a request sweep run right after it reads the
+            // new link; the merge command marks the end of the events and reads only its own.
+            yield* linksFrom(fixture, reactor, [
+              linkUpdated(FIRST_READ_THREAD, links[0]!),
+              linkUpdated(SETTLED_THREAD, links[1]!),
+            ]);
+            assert.deepStrictEqual(yield* Ref.getAndSet(polled, []), [[7, false]]);
+
+            // MUST-SAY-NO: the retry sweep half a tick later does not read it either.
+            yield* sweepAgain(fixture, reactor);
+            assert.deepStrictEqual(yield* Ref.get(polled), []);
+            yield* Ref.set(invalidated, []);
+
+            // The poll reads both, the settled thread's too, fresh from the host.
+            yield* sweepAgain(fixture, reactor);
+            const read = yield* Ref.get(polled);
+            assert.deepStrictEqual(
+              read.filter(([number]) => number >= 42).toSorted(([a], [b]) => a - b),
+              [
+                [42, true],
+                [43, true],
+              ],
+            );
+            assert.deepStrictEqual(
+              (yield* Ref.get(invalidated)).filter((number) => number >= 42).toSorted(),
+              [42, 43],
+            );
+          }).pipe(Effect.provide(fixture.layer));
+        }),
+      ),
+  );
+
+  it.effect.each(["a person's refresh", "a state change"] as const)(
+    "MUST-SAY-NO: %s still reads a new link at once",
+    (asker) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(TICK_START_MS);
+          const fixture = yield* makeHarness({ snapshot: firstReadSnapshot([]) });
+
+          yield* Effect.gen(function* () {
+            const reactor = yield* startAndSweep(fixture);
+            const link = makeLink(42);
+            yield* Ref.set(fixture.snapshots, firstReadSnapshot([link]));
+            yield* linksFrom(fixture, reactor, [linkUpdated(FIRST_READ_THREAD, link)]);
+            yield* Ref.set(fixture.summaryCalls, []);
+
+            if (asker === "a state change") yield* Queue.offer(fixture.stateChanges, link);
+            else yield* reactor.requestSync(link, PERSON_REQUEST);
+            yield* Queue.take(fixture.snapshotReads);
+            yield* reactor.drain;
+            assert.deepStrictEqual(
+              (yield* Ref.get(fixture.summaryCalls)).map((call) => call.number),
+              [42],
+            );
+          }).pipe(Effect.provide(fixture.layer));
+        }),
+      ),
+  );
+
+  it.effect("retries a failed first read on the failure backoff, not at the next poll", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(TICK_START_MS);
+        const failing = yield* Ref.make(true);
+        const fixture = yield* makeHarness({
+          snapshot: firstReadSnapshot([]),
+          summary: (input) =>
+            Effect.flatMap(Ref.get(failing), (down) =>
+              down && input.number === 42
+                ? Effect.fail(
+                    new PullRequestOperationError({ operation: "summary", detail: "host down" }),
+                  )
+                : Effect.succeed(makeSummary(input)),
+            ),
+        });
+
+        yield* Effect.gen(function* () {
+          const reactor = yield* startAndSweep(fixture);
+          const link = makeLink(42);
+          yield* Ref.set(fixture.snapshots, firstReadSnapshot([link]));
+          yield* linksFrom(fixture, reactor, [linkUpdated(FIRST_READ_THREAD, link)]);
+          yield* sweepFor(fixture, reactor, 2);
+          assert.deepStrictEqual(
+            (yield* Ref.get(fixture.summaryCalls)).filter((call) => call.number === 42).length,
+            1,
+          );
+          yield* Ref.set(failing, false);
+          yield* Ref.set(fixture.summaryCalls, []);
+
+          yield* sweepAgain(fixture, reactor);
+          assert.deepStrictEqual(
+            (yield* Ref.get(fixture.summaryCalls)).map((call) => call.number),
+            [42],
+          );
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
+  it.effect("reads a link added while the poll reads in the poll after, not between", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(TICK_START_MS);
+        const gate = yield* Ref.make<Deferred.Deferred<void> | null>(null);
+        const reading = yield* Deferred.make<void>();
+        const fixture = yield* makeHarness({
+          snapshot: firstReadSnapshot([]),
+          summary: (input) =>
+            Effect.gen(function* () {
+              const wait = yield* Ref.get(gate);
+              if (wait !== null && input.number === 8) {
+                yield* Deferred.succeed(reading, undefined);
+                yield* Deferred.await(wait);
+              }
+              return makeSummary(input);
+            }),
+        });
+
+        yield* Effect.gen(function* () {
+          const reactor = yield* startAndSweep(fixture);
+          const release = yield* Deferred.make<void>();
+          yield* Ref.set(gate, release);
+          // The retry sweep, then the poll, which holds on pull request 8 until released.
+          yield* TestClock.adjust(BACKGROUND_PULL_REQUEST_POLL_INTERVAL);
+          yield* Deferred.await(reading);
+          yield* Queue.clear(fixture.snapshotReads);
+          yield* Ref.set(gate, null);
+
+          const link = makeLink(42);
+          yield* Ref.set(fixture.snapshots, firstReadSnapshot([link]));
+          yield* Queue.offerAll(fixture.domainEvents, [
+            linkUpdated(FIRST_READ_THREAD, link),
+            commandRan(MERGING_THREAD, "gh pr merge 7", undefined, "merge"),
+          ]);
+          // The merge command's own thread read marks the link update handled.
+          yield* Queue.take(fixture.snapshotReads);
+          yield* Deferred.succeed(release, undefined);
+          yield* Queue.take(fixture.snapshotReads);
+          yield* reactor.drain;
+          yield* Ref.set(fixture.summaryCalls, []);
+
+          // MUST-SAY-NO: the poll that was reading took no note of it, nor does the retry sweep.
+          yield* sweepAgain(fixture, reactor);
+          assert.deepStrictEqual(yield* Ref.get(fixture.summaryCalls), []);
+
+          yield* sweepAgain(fixture, reactor);
+          assert.deepStrictEqual(
+            (yield* Ref.get(fixture.summaryCalls))
+              .map((call) => call.number)
+              .filter((number) => number === 42),
+            [42],
           );
         }).pipe(Effect.provide(fixture.layer));
       }),

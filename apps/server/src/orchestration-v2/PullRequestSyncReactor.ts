@@ -536,6 +536,10 @@ export const make = Effect.gen(function* () {
   // PR keys read at once wait in `pendingRequests` for one queued sweep, so a burst of them is
   // read together and shares the summary batches.
   let requestedSweepQueued = false;
+  // PR keys of links added or synced since the last poll that have no snapshot yet. The next
+  // poll reads them in its own batched document instead of one summary document each; a person,
+  // a state change or a failure retry still reads at once.
+  const firstReads = new Set<string>();
   // The tick in which each pull request last read at once without a person asking.
   const promptReadTicks = new Map<string, number>();
   const retryStacks = new Set<string>();
@@ -559,7 +563,13 @@ export const make = Effect.gen(function* () {
     const last = lastSyncedAt.get(key);
     const sinceLastMs = last === undefined ? Number.POSITIVE_INFINITY : nowMs - last;
     if (missing.has(key)) return sinceLastMs >= SLOW_SYNC_INTERVAL_MS;
-    if (retryStacks.has(key) || active.some((entry) => entry.link.snapshot === null)) return true;
+    if (retryStacks.has(key)) return true;
+    if (active.some((entry) => entry.link.snapshot === null)) {
+      // Only a pull request this server never read waits for the poll; one read before does not.
+      return (
+        polling || last !== undefined || !firstReads.has(threadPullRequestKeyOf(entries[0]!.link))
+      );
+    }
     // Merged snapshots without mergedAt cannot settle threads; reread slowly until supplied.
     const isFinal = ({ link: { snapshot } }: LinkEntry) =>
       snapshot?.state === "merged"
@@ -594,14 +604,17 @@ export const make = Effect.gen(function* () {
     }
 
     // A host-level refresh reaches every project, each retaining its own pending retry.
+    const polling = scope === "poll";
     for (const [key, entries] of groups) {
-      if (!pendingRequests.has(threadPullRequestKeyOf(entries[0]!.link))) continue;
+      const prKey = threadPullRequestKeyOf(entries[0]!.link);
+      if (!pendingRequests.has(prKey) && !(polling && firstReads.has(prKey))) continue;
       requested.add(key);
       // A new request reads at once; a failure after it backs off further, not from the start.
       const failed = failedReads.get(key);
       if (failed !== undefined) failedReads.set(key, { ...failed, retryAtMs: nowMs });
     }
     pendingRequests.clear();
+    if (polling) firstReads.clear();
 
     for (const key of lastSyncedAt.keys()) if (!groups.has(key)) lastSyncedAt.delete(key);
     for (const key of retryStacks) if (!groups.has(key)) retryStacks.delete(key);
@@ -802,6 +815,8 @@ export const make = Effect.gen(function* () {
       syncGroup(key, entries).pipe(
         Effect.catchCause((cause) => {
           if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause);
+          // A failed first read retries on the failure backoff, not at the next poll.
+          firstReads.delete(threadPullRequestKeyOf(entries[0]!.link));
           const retryAt = rateLimitRetryAt(cause);
           if (retryAt !== undefined) {
             pausedUntil.set(pauseKey, Math.max(retryAt, pausedUntil.get(pauseKey) ?? 0));
@@ -827,7 +842,6 @@ export const make = Effect.gen(function* () {
       // One read per pull request, often a CLI process, so these keep the narrower width.
       unbatched: { width: 25, reads: yield* Semaphore.make(25) },
     };
-    const polling = scope === "poll";
     const isPaused = (pauseKey: string, atMs: number) => (pausedUntil.get(pauseKey) ?? 0) > atMs;
     // Judged once a slot is free, so a stack retry a sibling flags meanwhile still counts, and
     // pauses set during the sweep apply at once.
@@ -928,9 +942,10 @@ export const make = Effect.gen(function* () {
         ) {
           continue;
         }
-        yield* requestSync(link);
+        firstReads.add(threadPullRequestKeyOf(link));
       }
     },
+    Effect.withSpan("PullRequestSyncReactor.deferFirstReads"),
     Effect.catchCause(logSkipped("pull request refresh after link update skipped", {})),
   );
 
@@ -1088,6 +1103,7 @@ export const make = Effect.gen(function* () {
       Effect.suspend(() => {
         const pending = threadPullRequestKeyOf(key);
         pendingRequests.add(pending);
+        firstReads.delete(pending);
         if (options?.immediate !== true) {
           // A state that keeps changing, or a link updated again, reads on the next sweep instead.
           const tick = Math.floor(nowMs / POLL_INTERVAL_MS);
