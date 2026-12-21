@@ -40,7 +40,7 @@ import * as ServerActivation from "../serverActivation.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as PullRequestSyncReactor from "./PullRequestSyncReactor.ts";
-import { type PullRequestTestThread } from "./testkit/pullRequestFixtures.ts";
+import { type PullRequestTestThread } from "../../testkit/PullRequestFixtures.ts";
 
 const NOW = "2026-08-28T12:00:00.000Z";
 // The first background tick boundary after NOW; tests that count polls start on it, where the poll
@@ -235,6 +235,7 @@ const makeHarness = Effect.fn("makePullRequestSyncHarness")(function* (options: 
 
   const layerDependencies = Layer.mergeAll(
     Layer.mock(PullRequestService.PullRequestService)({
+      pollsChecks: () => false,
       withSharedProjectReads: (effect) => effect,
       batchesReads: (input) => Effect.succeed(options.batchesReads?.(input) ?? true),
       summary,
@@ -261,7 +262,7 @@ const makeHarness = Effect.fn("makePullRequestSyncHarness")(function* (options: 
               .map((thread) => ({
                 id: thread.id,
                 projectId: thread.projectId,
-                lineage: {
+                lineage: thread.lineage ?? {
                   parentThreadId: null,
                   relationshipToParent: null,
                   rootThreadId: thread.id,
@@ -279,7 +280,7 @@ const makeHarness = Effect.fn("makePullRequestSyncHarness")(function* (options: 
           Effect.andThen(Effect.die(new Error("pull request sync must not read the shell"))),
         ),
       dispatch,
-      streamDomainEvents: Stream.fromQueue(domainEvents),
+      streamReactorEvents: () => Stream.fromQueue(domainEvents),
     }),
     Layer.succeed(ServerActivation.ServerActivation, Deferred.await(activation)),
     Layer.succeed(SecureRandom.SecureRandom, testCrypto),
@@ -826,6 +827,98 @@ describe("PullRequestSyncReactor", () => {
         assert.deepStrictEqual(
           (yield* Ref.get(fixture.summaryCalls)).map((call) => call.number).toSorted(),
           [5, 6, 7],
+        );
+      }).pipe(Effect.provide(fixture.layer));
+    }),
+  );
+
+  it.effect("does not sweep a link an idle side chat inherited from its settled parent", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const parentId = ThreadId.make("parent");
+      const inherited = makeLink(9, null, { linkedAt: "2026-08-10T00:00:00.000Z" });
+      const fixture = yield* makeHarness({
+        snapshot: makeSnapshot([
+          makeThread("parent", {
+            settledOverride: "settled",
+            settledAt: "2026-08-21T00:00:00.000Z",
+            pullRequests: [inherited],
+          }),
+          makeThread("side-chat", {
+            createdAt: "2026-08-15T00:00:00.000Z",
+            lineage: {
+              parentThreadId: parentId,
+              relationshipToParent: "fork",
+              rootThreadId: parentId,
+              sideChat: true,
+            },
+            pullRequests: [inherited],
+          }),
+        ]),
+        summary: (input) =>
+          Effect.fail(
+            new PullRequestOperationError({
+              operation: "summary",
+              detail: `pull request ${input.number} not found`,
+              reason: "not-found",
+            }),
+          ),
+      });
+
+      yield* Effect.gen(function* () {
+        const reactor = yield* startAndSweep(fixture);
+        yield* sweepFor(fixture, reactor, 60);
+        assert.deepStrictEqual(yield* Ref.get(fixture.summaryCalls), []);
+      }).pipe(Effect.provide(fixture.layer));
+    }),
+  );
+
+  it.effect("still sweeps links a side chat watches or added after its parent settled", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const parentId = ThreadId.make("parent");
+      const watch = {
+        startedAt: NOW,
+        headSha: "aaaaaaaaaa",
+        failedChecks: [],
+        passed: false,
+        passedChecks: [],
+        remarksThrough: NOW,
+        remarkIds: [],
+        conflicting: false,
+        wakes: 0,
+      };
+      const fixture = yield* makeHarness({
+        snapshot: makeSnapshot([
+          makeThread("parent", {
+            settledOverride: "settled",
+            settledAt: "2026-08-21T00:00:00.000Z",
+            pullRequests: [makeLink(9), makeLink(10)],
+          }),
+          makeThread("side-chat", {
+            createdAt: "2026-08-15T00:00:00.000Z",
+            lineage: {
+              parentThreadId: parentId,
+              relationshipToParent: "fork",
+              rootThreadId: parentId,
+              sideChat: true,
+            },
+            pullRequests: [
+              makeLink(9, null, { watch }),
+              makeLink(10),
+              makeLink(11, null, { linkedAt: "2026-08-16T00:00:00.000Z" }),
+            ],
+          }),
+        ]),
+      });
+
+      yield* Effect.gen(function* () {
+        yield* startAndSweep(fixture);
+        assert.deepStrictEqual(
+          (yield* Ref.get(fixture.summaryCalls))
+            .map((call) => call.number)
+            .toSorted((a, b) => a - b),
+          [9, 11],
         );
       }).pipe(Effect.provide(fixture.layer));
     }),
@@ -1511,13 +1604,16 @@ describe("PullRequestSyncReactor", () => {
         conflicting: false,
         wakes: 0,
       };
+      const watchedLink = makeLink(
+        7,
+        { state: "open" },
+        { watch: { ...watch, checksPending: false } },
+      );
       const fixture = yield* makeHarness({
         snapshot: makeSnapshot([
-          makeThread("agent", {
-            pullRequests: [
-              makeLink(7, { state: "open" }, { watch: { ...watch, checksPending: false } }),
-            ],
-          }),
+          makeThread("agent-heredoc", { pullRequests: [watchedLink] }),
+          makeThread("agent-push", { pullRequests: [watchedLink] }),
+          makeThread("agent-stack", { pullRequests: [watchedLink] }),
           makeThread("unread", {
             pullRequests: [makeLink(8, { state: "open" }, { watch })],
           }),
@@ -1526,20 +1622,32 @@ describe("PullRequestSyncReactor", () => {
 
       yield* Effect.gen(function* () {
         yield* startAndSweep(fixture);
-        const agent = ThreadId.make("agent");
+        const agentHeredoc = ThreadId.make("agent-heredoc");
+        const agentPush = ThreadId.make("agent-push");
+        const agentStack = ThreadId.make("agent-stack");
         yield* Queue.offerAll(fixture.domainEvents, [
-          commandRan(agent, "git status && echo 'then git push'", undefined, "status"),
-          // A watch that has not read its checks yet has no answer to forget.
+          commandRan(agentHeredoc, "git status && echo 'then git push'", undefined, "status"),
           commandRan(ThreadId.make("unread"), "git push", undefined, "unread-push"),
-          commandRan(agent, "cat <<'EOF' > /tmp/msg && git push\nmsg\nEOF", undefined, "heredoc"),
-          commandRan(agent, "cd app && git -C . push --force-with-lease", undefined, "push"),
-          commandRan(agent, '/bin/zsh -lc "gh stack submit --auto"', undefined, "stack"),
+          commandRan(
+            agentHeredoc,
+            "cat <<'EOF' > /tmp/msg && git push\nmsg\nEOF",
+            undefined,
+            "heredoc",
+          ),
+          commandRan(agentPush, "cd app && git -C . push --force-with-lease", undefined, "push"),
+          commandRan(agentStack, '/bin/zsh -lc "gh stack submit --auto"', undefined, "stack"),
         ]);
-        for (const item of ["heredoc", "push", "stack"]) {
+        for (const [threadId, item] of [
+          [ThreadId.make("unread"), "unread-push"],
+          [agentHeredoc, "heredoc"],
+          [agentPush, "push"],
+          [agentStack, "stack"],
+        ] as const) {
           const command = yield* Queue.take(fixture.reopenCommands);
+          assert.isTrue(command.afterPush);
           assert.deepStrictEqual(
             [command.threadId, command.commandId],
-            [agent, `server:pr-push-checks:agent:item:agent:${item}`],
+            [threadId, `server:pr-push-checks:${threadId}:item:${threadId}:${item}`],
           );
         }
       }).pipe(Effect.provide(fixture.layer));

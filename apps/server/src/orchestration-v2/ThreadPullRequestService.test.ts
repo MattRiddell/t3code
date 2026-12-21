@@ -160,6 +160,7 @@ describe("ThreadPullRequestServiceV2 reads", () => {
             }),
         }),
         Layer.mock(PullRequestService.PullRequestService)({
+          pollsChecks: () => false,
           notifyLinkedThreadsChanged: Effect.void,
         }),
         Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
@@ -401,6 +402,7 @@ describe("ThreadPullRequestServiceV2 reads", () => {
         Layer.mock(ProjectStore.ProjectStoreV2)({ listShells: () => Effect.succeed([]) }),
         Layer.mock(GitManager.GitManager)({}),
         Layer.mock(PullRequestService.PullRequestService)({
+          pollsChecks: () => false,
           notifyLinkedThreadsChanged: Queue.offer(notified, undefined).pipe(Effect.asVoid),
         }),
         Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
@@ -500,6 +502,7 @@ describe("ThreadPullRequestServiceV2 reads", () => {
               }),
           }),
           Layer.mock(PullRequestService.PullRequestService)({
+            pollsChecks: () => false,
             notifyLinkedThreadsChanged: Effect.void,
           }),
           Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
@@ -618,16 +621,10 @@ describe("ThreadPullRequestServiceV2 reads", () => {
               getShell: () => Effect.succeedSome(project),
             }),
             Layer.mock(GitManager.GitManager)({
-              localStatus: ({ cwd }) =>
-                Effect.succeed({
-                  isRepo: true,
-                  refName: cwd.endsWith("/api")
-                    ? "feature/api"
-                    : branch === null
-                      ? "main"
-                      : "other",
-                  isDefaultRef: !cwd.endsWith("/api") && branch === null,
-                } as never),
+              readNonDefaultBranch: (cwd) =>
+                Effect.succeed(
+                  cwd.endsWith("/api") ? "feature/api" : branch === null ? null : "other",
+                ),
               branchPullRequest: (input) =>
                 Queue.offer(lookedUp, undefined).pipe(
                   Effect.map(() => {
@@ -645,7 +642,7 @@ describe("ThreadPullRequestServiceV2 reads", () => {
                   }),
                 ),
             }),
-            Layer.mock(PullRequestService.PullRequestService)({}),
+            Layer.mock(PullRequestService.PullRequestService)({ pollsChecks: () => false }),
             Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
               resolve: () => Effect.succeed(null),
             }),
@@ -791,6 +788,7 @@ describe("ThreadPullRequestServiceV2 reads", () => {
             checkedOutPullRequest: () => Effect.succeed(checkedOut),
           }),
           Layer.mock(PullRequestService.PullRequestService)({
+            pollsChecks: () => false,
             summary: () =>
               Effect.succeed({
                 ...detected,
@@ -931,6 +929,7 @@ describe("ThreadPullRequestServiceV2 reads", () => {
             branchPullRequest: () => Effect.succeed(null),
           }),
           Layer.mock(PullRequestService.PullRequestService)({
+            pollsChecks: () => false,
             summary: () =>
               Effect.succeed({
                 ...savedReference,
@@ -1066,6 +1065,7 @@ describe("ThreadPullRequestServiceV2 reads", () => {
             Effect.succeed(options?.freshGitState === true ? fresh : mergedPullRequest43),
         }),
         Layer.mock(PullRequestService.PullRequestService)({
+          pollsChecks: () => false,
           notifyLinkedThreadsChanged: Effect.void,
         }),
         Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({

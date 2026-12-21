@@ -170,6 +170,7 @@ fragment AgentReadFields on Repository {
       nodes {
         commit {
           statusCheckRollup {
+            state
             contexts(first: 100) {
               nodes {
                 ...CheckContext
