@@ -25,31 +25,31 @@ import { openZipArchive } from "../zipArchive.ts";
 // https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json
 // Never pin below 156.0.8078.70: the shell has no CRLSet and older SPKI blocklists trust
 // compromised eMudhra intermediates (crrev.com/c/8627687).
-export const VERSION = "159.0.8154.59";
+export const VERSION = "159.0.8154.112";
 const ARCHIVES = {
   linux64: {
-    bytes: 131_910_365,
-    sha256: "175781202ddace36fc99c5f7ea3d610bb43a6e0bebe318ac61fd4480b0d3f693",
+    bytes: 131_970_436,
+    sha256: "698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802",
   },
   "linux-arm64": {
-    bytes: 130_026_028,
-    sha256: "d5ab64c278bdc6902aa45101a5b35901436e6f1334c4792a5272a1f1976f1359",
+    bytes: 130_065_932,
+    sha256: "c9133d3f2ab193c266b6b5611e65d30813c8168896e15d00440df4030757bd00",
   },
   "mac-arm64": {
-    bytes: 105_776_399,
-    sha256: "ecc6d4de24a3b0319fd1c6b7c284d05c6798ce4649c4b74a7d657fd6ad1b4c3b",
+    bytes: 105_866_992,
+    sha256: "8f64b835cbc04ab0a6f6cf014fcf5b1acd97bc386045e96d5e3d8fddc9714a54",
   },
   "mac-x64": {
-    bytes: 112_067_380,
-    sha256: "a4d6ed656087e7465f2a72a59878680497b3b1771c38fa10292b576bd0bc6566",
+    bytes: 112_225_692,
+    sha256: "07deeee4d25bd2e561f7c5c215dd777e0d691f2088956f73d473323a8d3075a8",
   },
   win32: {
-    bytes: 119_841_972,
-    sha256: "58a760dbb4bae464bb958794513ba2dc583d0d54c7ed90633403c4ceba3139c0",
+    bytes: 119_836_995,
+    sha256: "05114b94562f38218fcf7fc85ff58f88228f123c73680366206074f2b13dad92",
   },
   win64: {
-    bytes: 130_024_795,
-    sha256: "634e2d077112b1e86f8cdea50aaecd6c47e53c247009fe9c200c54aa281f2ea2",
+    bytes: 130_120_919,
+    sha256: "7ad3b156ffc0c19e6cb6ecb2767c00b4d97496425d1792688e1a98bed58e8ccd",
   },
 } as const;
 
