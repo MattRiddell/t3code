@@ -4244,6 +4244,9 @@ const make = Effect.gen(function* () {
 
   const activityCache = yield* makeActivityCache();
   const conversationCache = yield* makeActivityCache("conversation");
+  // Combined reads include timeline metadata but omit commit stats. Keep them apart
+  // from both the narrower conversation and the UI's full activity.
+  const agentActivityCache = yield* makeActivityCache();
 
   const artifactsCache = yield* Cache.makeWith(
     Effect.fn("PullRequestService.artifacts")(function* ([reference, page, headSha]: readonly [
@@ -4368,7 +4371,8 @@ const make = Effect.gen(function* () {
     const key = refCacheKey(input);
     const heldDetail = yield* Cache.getSuccess(detailCache, key);
     let heldActivity = yield* Cache.getSuccess(activityCache, key);
-    if (Option.isNone(heldActivity)) heldActivity = yield* Cache.getSuccess(conversationCache, key);
+    if (Option.isNone(heldActivity))
+      heldActivity = yield* Cache.getSuccess(agentActivityCache, key);
     let snapshot: AgentReadSnapshot;
     let value: PullRequestAgentRead;
     if (Option.isSome(heldDetail) && Option.isSome(heldActivity)) {
@@ -4382,7 +4386,7 @@ const make = Effect.gen(function* () {
         value = yield* Effect.all(
           {
             detail: detail({ ...input, allowStale: false }),
-            activity: activity(input, "conversation"),
+            activity: activity(input),
           },
           { concurrency: "unbounded" },
         );
@@ -4405,7 +4409,7 @@ const make = Effect.gen(function* () {
         if (fromHost) {
           yield* recordDetailRead(key, statsKey, value.detail);
           yield* Cache.set(detailCache, key, value.detail);
-          yield* Cache.set(conversationCache, key, value.activity);
+          yield* Cache.set(agentActivityCache, key, value.activity);
         }
       }
     }

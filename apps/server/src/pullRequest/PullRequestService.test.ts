@@ -3278,11 +3278,28 @@ it.effect("serves an agent's read from the detail and activity the server alread
     });
 
     const detail = yield* service.detail({ ...agentReadRef, allowStale: false });
-    yield* service.activity(agentReadRef, "conversation");
+    yield* service.activity(agentReadRef);
     const read = yield* service.agentRead(agentReadRef);
 
     expect(reads).toEqual({ combined: 0, separate: 2 });
     expect(read.detail.headSha).toBe(detail.headSha);
+  }),
+);
+
+it.effect("does not serve a conversation-only cache entry as agent activity", () =>
+  Effect.gen(function* () {
+    const reads = { combined: 0, separate: 0 };
+    const service = yield* makeService({
+      projects: [agentReadProject],
+      providers: [combinedReadProvider(reads)],
+    });
+
+    yield* service.detail({ ...agentReadRef, allowStale: false });
+    yield* service.activity(agentReadRef, "conversation");
+    const read = yield* service.agentRead(agentReadRef);
+
+    expect(reads).toEqual({ combined: 1, separate: 2 });
+    expect(read.detail.headSha).toBe("head-1");
   }),
 );
 
@@ -3383,10 +3400,13 @@ it.effect("reads detail and activity separately from a provider with no combined
               reads += 1;
               return hostedChangeRequest("Body");
             }),
-          getChangeRequestActivity: () =>
+          getChangeRequestActivity: (_input, mode) =>
             Effect.sync(() => {
               reads += 1;
               return {
+                ...(mode === undefined
+                  ? { author: { login: "octocat", name: null, avatarUrl: null } }
+                  : {}),
                 comments: [],
                 commentCount: 0,
                 commentsTruncated: false,
@@ -3402,6 +3422,7 @@ it.effect("reads detail and activity separately from a provider with no combined
 
     expect(reads).toBe(2);
     expect(read.detail.number).toBe(1);
+    expect(read.activity.author?.login).toBe("octocat");
   }),
 );
 

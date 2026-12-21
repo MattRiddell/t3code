@@ -218,7 +218,7 @@ const makeHarness = Effect.fn("makePullRequestsToolkitHarness")(function* (
           Effect.all(
             {
               detail: fakeDetail({ ...ref, allowStale: false }),
-              activity: fakeActivity(ref, "conversation"),
+              activity: fakeActivity(ref),
             },
             { concurrency: "unbounded" },
           );
